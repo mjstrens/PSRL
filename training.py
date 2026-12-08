@@ -142,7 +142,7 @@ def _advance_training_step(session: dict) -> dict:
         action,
     )
     next_state, reward, goal_reached = env.step(action)
-    agent.update_model(state, action, next_state, reward)
+    agent.update_model(state, action, next_state, reward, goal_reached)
     session["wall_transition_probability_sampled_sum"] += sampled_wall_probability
     session["wall_transition_probability_posterior_sum"] += posterior_wall_probability
     session["wall_transition_probability_count"] += 1

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from itertools import product
 import numpy as np
+
+from state_space import IntegerVectorSpace
 
 
 class DeardenMazeEnv:
@@ -59,13 +62,21 @@ class DeardenMazeEnv:
             if self.include_wall_states or (r, c) not in self.walls
         ]
         self.location_indices = {location: i for i, location in enumerate(self.locations)}
-        self.states = [
-            (r, c, flags)
-            for r, c in self.locations
-            for flags in range(self.FLAG_STATE_COUNT)
-        ]
-        self.state_indices = {state: i for i, state in enumerate(self.states)}
-        self.start_state = (self.start[0], self.start[1], 0)
+        self.state_space = IntegerVectorSpace(
+            dimensions=(
+                ("row", 0, self.rows - 1),
+                ("column", 0, self.cols - 1),
+                *((f"flag_{index}", 0, 1) for index in range(self.FLAG_COUNT)),
+            ),
+            states=(
+                (r, c, *flags)
+                for r, c in self.locations
+                for flags in product((0, 1), repeat=self.FLAG_COUNT)
+            ),
+        )
+        self.states = list(self.state_space.states)
+        self.state_indices = self.state_space.state_indices
+        self.start_state = self.state_from_flag_mask(*self.start, 0)
         self.pos = self.start_state
         self.steps = 0
         self.successors = self._build_successors()
@@ -79,11 +90,28 @@ class DeardenMazeEnv:
     def act_dim(self) -> int:
         return 4
 
-    def pos_to_idx(self, state: tuple[int, int, int]) -> int:
-        return self.state_indices[state]
+    def pos_to_idx(self, state: tuple[int, ...]) -> int:
+        return self.state_space.index_of(state)
 
-    def idx_to_pos(self, idx: int) -> tuple[int, int, int]:
+    def idx_to_pos(self, idx: int) -> tuple[int, ...]:
         return self.states[idx]
+
+    def state_from_flag_mask(self, row: int, column: int, mask: int) -> tuple[int, ...]:
+        if not 0 <= mask < self.FLAG_STATE_COUNT:
+            raise ValueError(
+                f"Flag mask must be between 0 and {self.FLAG_STATE_COUNT - 1}."
+            )
+        return (
+            row,
+            column,
+            *((mask >> index) & 1 for index in range(self.FLAG_COUNT)),
+        )
+
+    def flag_mask_from_state(self, state: tuple[int, ...]) -> int:
+        return sum(
+            int(flag) << index
+            for index, flag in enumerate(state[2:])
+        )
 
     def most_visited_flag_states(self, state_occupancy: np.ndarray) -> np.ndarray:
         if state_occupancy.shape != (self.n_states,):
@@ -95,8 +123,8 @@ class DeardenMazeEnv:
         flag_states = np.full((self.rows, self.cols), -1, dtype=np.int8)
         for r, c in self.locations:
             indices = [
-                self.pos_to_idx((r, c, flags))
-                for flags in range(self.FLAG_STATE_COUNT)
+                self.pos_to_idx(self.state_from_flag_mask(r, c, mask))
+                for mask in range(self.FLAG_STATE_COUNT)
             ]
             flag_states[r, c] = int(np.argmax(state_occupancy[indices]))
         return flag_states
@@ -122,11 +150,25 @@ class DeardenMazeEnv:
                 if isinstance(flag_state, np.ndarray)
                 else flag_state
             )
-            grid[r, c] = float(values[self.pos_to_idx((r, c, state_flags))])
+            grid[r, c] = float(
+                values[self.pos_to_idx(self.state_from_flag_mask(r, c, state_flags))]
+            )
         return grid
 
-    def _move(self, state: tuple[int, int, int], action: int) -> tuple[int, int, int]:
-        r, c, flags = state
+    def _state_after_departure(
+        self,
+        state: tuple[int, ...],
+        destination: tuple[int, int],
+    ) -> tuple[int, ...]:
+        flags = list(state[2:])
+        if destination != state[:2]:
+            flag_index = self.FLAG_LOCATIONS.get(state[:2])
+            if flag_index is not None:
+                flags[flag_index] = 1
+        return (*destination, *flags)
+
+    def _move(self, state: tuple[int, ...], action: int) -> tuple[int, ...]:
+        r, c = state[:2]
         dr, dc = self.DELTAS[action]
         next_location = (r + dr, c + dc)
         if (
@@ -135,17 +177,14 @@ class DeardenMazeEnv:
             and 0 <= next_location[1] < self.cols
         ):
             r, c = next_location
-        flag_index = self.FLAG_LOCATIONS.get((r, c))
-        if flag_index is not None:
-            flags |= 1 << flag_index
-        return r, c, flags
+        return self._state_after_departure(state, (r, c))
 
     def would_action_hit_wall(
         self,
-        state: tuple[int, int, int],
+        state: tuple[int, ...],
         action: int,
     ) -> bool:
-        r, c, _ = state
+        r, c = state[:2]
         dr, dc = self.DELTAS[action]
         return (r + dr, c + dc) in self.walls
 
@@ -159,14 +198,17 @@ class DeardenMazeEnv:
             else:
                 possible_successors = [self.pos_to_idx(state)]
                 for direction in range(self.act_dim):
-                    r, c, flags = state
+                    r, c = state[:2]
                     dr, dc = self.DELTAS[direction]
                     next_location = (r + dr, c + dc)
                     if (
                         self.include_wall_states
                         and next_location in self.walls
                     ):
-                        successor = (*next_location, flags)
+                        successor = self._state_after_departure(
+                            state,
+                            next_location,
+                        )
                     else:
                         successor = self._move(state, direction)
                     if successor[:2] == self.goal:
@@ -176,13 +218,13 @@ class DeardenMazeEnv:
             successors.append([allowable] * self.act_dim)
         return successors
 
-    def reset(self) -> tuple[int, int, int]:
+    def reset(self) -> tuple[int, ...]:
         self.pos = self.start_state
         self.steps = 0
         self.last_goal_state = None
         return self.pos
 
-    def step(self, action: int) -> tuple[tuple[int, int, int], float, bool]:
+    def step(self, action: int) -> tuple[tuple[int, ...], float, bool]:
         if action not in self.DELTAS:
             raise ValueError(f"Unknown action: {action}")
 
@@ -194,7 +236,7 @@ class DeardenMazeEnv:
 
         self.pos = self._move(self.pos, chosen_action)
         if self.pos[:2] == self.goal:
-            reward = float(bin(int(self.pos[2])).count("1"))
+            reward = float(sum(self.pos[2:]))
             self.last_goal_state = self.pos
             self.pos = self.start_state
             return self.pos, reward, True

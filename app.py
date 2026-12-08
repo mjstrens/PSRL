@@ -30,7 +30,8 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
         "Uses the 6×7 Dearden Maze environment from acguez/bamcp: 33 walkable locations, three flags, "
         "0.1 perpendicular-action slip, and reward equal to collected flags when entering the "
         "goal state, followed immediately by reset to start. Planning remains Strens-style Bayesian DP: "
-        "sample a transition model over the selected successor support and a reward model from "
+        "sample an effect model (s, a, s′−s) over the selected integer-difference support, "
+        "with a special goal-reset effect, and a reward model from "
         "the configured reward prior, then run value "
         "iteration over all 264 states. The app resamples its hypothesis every 24 steps and "
         "continues training until Pause. By default episodes have no artificial timeout "
@@ -140,6 +141,11 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
                                 type="numpy",
                             )
                     status_out = gr.Textbox(label="Status & Metrics", interactive=False)
+                    movement_heatmap_out = gr.Image(
+                        label="Observed movement by action",
+                        interactive=False,
+                        type="numpy",
+                    )
                     gr.Markdown("### Returns & Reward per 30 Steps")
                     learning_curve_out = gr.Image(
                         label="Returns & Reward per 30 Steps",
@@ -187,7 +193,14 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
         reward_prior_std_input,
         episode_timeout_slider,
     ]
-    view_outputs = [session_state, combined_out, trajectory_out, status_out, learning_curve_out]
+    view_outputs = [
+        session_state,
+        combined_out,
+        trajectory_out,
+        status_out,
+        learning_curve_out,
+        movement_heatmap_out,
+    ]
 
     demo.load(
         fn=reset_agent,

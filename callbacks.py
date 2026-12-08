@@ -5,7 +5,12 @@ import numpy as np
 
 from bayesian_dp import DEFAULT_REWARD_PRIOR_STD, DEFAULT_ZERO_REWARD_PROBABILITY
 from environment import DeardenMazeEnv
-from rendering import DEFAULT_COLORMAP, MOST_VISITED_FLAG_STATES, _render_current_charts
+from rendering import (
+    DEFAULT_COLORMAP,
+    MOST_VISITED_FLAG_STATES,
+    _render_current_charts,
+    render_observed_movement_heatmaps,
+)
 from training import (
     DEFAULT_EPISODE_STEP_LIMIT,
     HYPOTHESIS_RESAMPLE_INTERVAL,
@@ -102,7 +107,14 @@ def reset_agent(
         f"episode timeout={'off' if int(episode_step_limit) == 0 else f'{int(episode_step_limit)} moves'}, "
         f"{_flag_state_description(flag_state)}."
     )
-    return new_session, combined_img, trajectory_img, status, learning_curve
+    return (
+        new_session,
+        combined_img,
+        trajectory_img,
+        status,
+        learning_curve,
+        render_observed_movement_heatmaps(new_session["agent"]),
+    )
 
 def run_training(
     gamma: float,
@@ -153,11 +165,9 @@ def run_training(
                 flag_state,
             )
             total_observations = int(np.sum(session["agent"].r_counts))
-            yield (
-                session,
-                combined_img,
-                trajectory_img,
-                f"Episode {len(session['episode_returns'])} complete "
+            episode_count = len(session["episode_returns"])
+            status = (
+                f"Episode {episode_count} complete "
                 f"({step_result['completion_reason']}) | "
                 f"Episode moves: {step_result['episode_steps']}/"
                 f"{int(episode_step_limit) or 'no-limit'} | "
@@ -167,13 +177,27 @@ def run_training(
                 f"Accumulated reward: {session['training_reward']:.2f} | "
                 f"Goals: {session['goals_reached']} | "
                 f"{total_observations:,} transitions observed"
-                f"{_wall_statistics_suffix(session)}",
+                f"{_wall_statistics_suffix(session)}"
+            )
+            yield (
+                session,
+                combined_img,
+                trajectory_img,
+                status,
                 learning_curve,
+                render_observed_movement_heatmaps(session["agent"]),
             )
 
 def stop_training(session: dict | None):
     if session is None:
-        return session, gr.skip(), gr.skip(), "No training session is available to stop.", gr.skip()
+        return (
+            session,
+            gr.skip(),
+            gr.skip(),
+            "No training session is available to stop.",
+            gr.skip(),
+            gr.skip(),
+        )
 
     total_observations = int(np.sum(session["agent"].r_counts))
     status = (
@@ -185,7 +209,14 @@ def stop_training(session: dict | None):
         f"{total_observations:,} transitions observed"
         f"{_wall_statistics_suffix(session)}"
     )
-    return session, gr.skip(), gr.skip(), status, gr.skip()
+    return (
+        session,
+        gr.skip(),
+        gr.skip(),
+        status,
+        gr.skip(),
+        render_observed_movement_heatmaps(session["agent"]),
+    )
 
 def run_rollout(
     gamma: float,
@@ -290,7 +321,14 @@ def run_rollout(
         f"({rollout_steps} environment steps) | "
         f"Reward: {total_reward:.2f}"
     )
-    return session, combined_img, trajectory_img, status, learning_curve
+    return (
+        session,
+        combined_img,
+        trajectory_img,
+        status,
+        learning_curve,
+        render_observed_movement_heatmaps(agent),
+    )
 
 def update_flag_state(
     gamma: float,
@@ -342,6 +380,7 @@ def update_flag_state(
         trajectory_img,
         f"Showing {_flag_state_description(flag_state)}.",
         learning_curve,
+        render_observed_movement_heatmaps(session["agent"]),
     )
 
 def switch_to_v2(

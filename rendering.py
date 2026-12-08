@@ -57,7 +57,9 @@ def compute_greedy_policy_grid(
                 if isinstance(flag_state, np.ndarray)
                 else flag_state
             )
-            state_idx = agent.env.pos_to_idx((r, c, state_flags))
+            state_idx = agent.env.pos_to_idx(
+                agent.env.state_from_flag_mask(r, c, state_flags)
+            )
             greedy[r, c] = int(np.argmax(q_table[state_idx]))
     return greedy
 
@@ -530,6 +532,126 @@ def render_views(
         flag_state=flag_state,
     )
 
+def render_observed_movement_heatmaps(agent: StrensBayesianDP) -> np.ndarray:
+    width, height = 720, 520
+    image = Image.new("RGB", (width, height), color=(248, 250, 252))
+    draw = ImageDraw.Draw(image)
+    title_font = _load_font(64)
+    label_font = _load_font(44)
+    count_font = _load_font(58)
+    draw.text(
+        (14, 8),
+        "Observed movement counts by action",
+        fill=(30, 41, 59),
+        font=title_font,
+    )
+    draw.text(
+        (14, 30),
+        "Rows: row change; columns: column change. Cell color/count shows frequency; resets are separate.",
+        fill=(71, 85, 105),
+        font=label_font,
+    )
+
+    action_names = ("Up", "Down", "Left", "Right")
+    maximum_count = max(
+        (
+            int(np.max(counts))
+            for counts in agent.observed_movement_counts_by_action.values()
+        ),
+        default=0,
+    )
+    panel_width = 344
+    panel_height = 222
+    panel_positions = ((12, 58), (364, 58), (12, 288), (364, 288))
+    cell_width = 78
+    cell_height = 44
+
+    def draw_centered_text(
+        text: str,
+        center_x: int,
+        center_y: int,
+        font: ImageFont.ImageFont,
+        fill: tuple[int, int, int],
+    ) -> None:
+        bounds = draw.textbbox((0, 0), text, font=font)
+        text_width = bounds[2] - bounds[0]
+        text_height = bounds[3] - bounds[1]
+        draw.text(
+            (center_x - text_width // 2, center_y - text_height // 2 - bounds[1]),
+            text,
+            fill=fill,
+            font=font,
+        )
+
+    for action, (panel_x, panel_y) in enumerate(panel_positions):
+        draw.rectangle(
+            (
+                panel_x,
+                panel_y,
+                panel_x + panel_width,
+                panel_y + panel_height,
+            ),
+            outline=(203, 213, 225),
+            width=1,
+        )
+        draw.text(
+            (panel_x + 8, panel_y + 5),
+            f"{action_names[action]} (resets: "
+            f"{agent.observed_reset_counts_by_action[action]})",
+            fill=(30, 41, 59),
+            font=label_font,
+        )
+
+        grid_x = panel_x + 74
+        grid_y = panel_y + 56
+        for column, delta_column in enumerate((-1, 0, 1)):
+            draw_centered_text(
+                f"dc={delta_column:+d}",
+                grid_x + column * cell_width + cell_width // 2,
+                panel_y + 43,
+                label_font,
+                (71, 85, 105),
+            )
+
+        counts = agent.observed_movement_counts_by_action[action]
+        for row, delta_row in enumerate((-1, 0, 1)):
+            draw_centered_text(
+                f"dr={delta_row:+d}",
+                panel_x + 36,
+                grid_y + row * cell_height + cell_height // 2,
+                label_font,
+                (71, 85, 105),
+            )
+            for column, delta_column in enumerate((-1, 0, 1)):
+                count = int(counts[delta_row + 1, delta_column + 1])
+                background = (
+                    _value_to_rgb(count / maximum_count)
+                    if count and maximum_count
+                    else (226, 232, 240)
+                )
+                left = grid_x + column * cell_width
+                top = grid_y + row * cell_height
+                draw.rectangle(
+                    (left, top, left + cell_width, top + cell_height),
+                    fill=background,
+                    outline=(248, 250, 252),
+                    width=2,
+                )
+                text_color = (
+                    (255, 255, 255)
+                    if _luminance(background) < 140
+                    else (30, 41, 59)
+                )
+                draw_centered_text(
+                    str(count),
+                    left + cell_width // 2,
+                    top + cell_height // 2,
+                    count_font,
+                    text_color,
+                )
+
+    return np.asarray(image, dtype=np.uint8)
+
 def _display_trajectories(session: dict) -> list[dict]:
     return list(session["trajectory_history"][-MAX_DISPLAYED_TRAJECTORIES:])
 
@@ -563,7 +685,11 @@ def _render_current_charts(
                 else display_flag_states
             )
             policy_grid[r, c] = int(
-                np.argmax(q_table[env.pos_to_idx((r, c, state_flags))])
+                np.argmax(
+                    q_table[
+                        env.pos_to_idx(env.state_from_flag_mask(r, c, state_flags))
+                    ]
+                )
             )
     combined_img = render_combined_view(
         env,
