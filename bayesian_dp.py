@@ -2,36 +2,119 @@ from __future__ import annotations
 
 import math
 import numpy as np
+from numba import njit
 
 from environment import DeardenMazeEnv
 
 DEFAULT_ZERO_REWARD_PROBABILITY = 0.0
+REWARD_REPORT_THRESHOLD = 0.5
+ACTION_LETTERS = "UDLR"
+
+
+def compact_state_action(
+    values: tuple[int, ...],
+    mask: tuple[bool, ...] | None = None,
+) -> str:
+    """Format (*state, action) as e.g. "16***;U"; unused inputs show as "*"."""
+    if mask is None:
+        mask = (True,) * len(values)
+    parts = [
+        str(value) if used else "*"
+        for value, used in zip(values[:-1], mask[:-1])
+    ]
+    separator = "," if any(len(part) > 1 for part in parts) else ""
+    action = ACTION_LETTERS[values[-1]] if mask[-1] else "*"
+    return f"{separator.join(parts)};{action}"
 DEFAULT_REWARD_PRIOR_STD = 0.1
+DEFAULT_REWARD_PRIOR_KAPPA = 0.01
+DEFAULT_TRANSITION_CONCENTRATION = 1.0
 DP_TOLERANCE = 1e-2
 DP_MAX_ITERATIONS = 1_000
+
+
+@njit(cache=True)
+def _solve_dp_kernel(
+    p_model: np.ndarray,
+    r_model: np.ndarray,
+    successors: np.ndarray,
+    values: np.ndarray,
+    gamma: float,
+    tol: float,
+    max_iters: int,
+) -> tuple[np.ndarray, np.ndarray, int, bool]:
+    n_states, n_actions, n_effects = p_model.shape
+    next_values = np.empty(n_states, dtype=np.float64)
+    iterations = 0
+    converged = False
+    for iteration in range(1, max_iters + 1):
+        difference = 0.0
+        for state in range(n_states):
+            best = -np.inf
+            for action in range(n_actions):
+                expected = 0.0
+                for effect in range(n_effects):
+                    expected += p_model[state, action, effect] * values[
+                        successors[state, action, effect]
+                    ]
+                q_value = r_model[state, action] + gamma * expected
+                if q_value > best or np.isnan(q_value):
+                    best = q_value
+            next_values[state] = best
+            delta = abs(best - values[state])
+            if delta > difference or np.isnan(delta):
+                difference = delta
+        values, next_values = next_values, values
+        iterations = iteration
+        if difference < tol:
+            converged = True
+            break
+
+    q_table = np.empty((n_states, n_actions), dtype=np.float64)
+    for state in range(n_states):
+        for action in range(n_actions):
+            expected = 0.0
+            for effect in range(n_effects):
+                expected += p_model[state, action, effect] * values[
+                    successors[state, action, effect]
+                ]
+            q_table[state, action] = r_model[state, action] + gamma * expected
+    return values, q_table, iterations, converged
 
 
 class StrensBayesianDP:
     """Bayesian DP with sparse transitions and configurable reward priors."""
 
     REWARD_PRIOR_MEAN = 0.0
+
     def __init__(
         self,
         env: DeardenMazeEnv,
         gamma: float = 0.99,
-        zero_reward_probability: float = DEFAULT_ZERO_REWARD_PROBABILITY,
         reward_prior_std: float = DEFAULT_REWARD_PRIOR_STD,
+        zero_reward_probability: float = DEFAULT_ZERO_REWARD_PROBABILITY,
+        transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+        proper_reward_prior: bool = False,
+        reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     ):
+        if not math.isfinite(reward_prior_std) or reward_prior_std <= 0.0:
+            raise ValueError("reward_prior_std must be greater than 0.")
         if not math.isfinite(zero_reward_probability) or not (
             0.0 <= zero_reward_probability <= 1.0
         ):
             raise ValueError("zero_reward_probability must be between 0 and 1.")
-        if not math.isfinite(reward_prior_std) or reward_prior_std <= 0.0:
-            raise ValueError("reward_prior_std must be greater than 0.")
+        if not math.isfinite(transition_concentration) or transition_concentration <= 0:
+            raise ValueError("transition_concentration must be greater than 0.")
+        if not math.isfinite(reward_prior_kappa) or reward_prior_kappa <= 0:
+            raise ValueError("reward_prior_kappa must be greater than 0.")
+        if proper_reward_prior and zero_reward_probability != 0.0:
+            raise ValueError("The proper reward prior requires zero_reward_probability=0.")
         self.env = env
         self.gamma = float(gamma)
-        self.zero_reward_probability = float(zero_reward_probability)
         self.reward_prior_std = float(reward_prior_std)
+        self.zero_reward_probability = float(zero_reward_probability)
+        self.transition_concentration = float(transition_concentration)
+        self.proper_reward_prior = bool(proper_reward_prior)
+        self.reward_prior_kappa = float(reward_prior_kappa)
         n_s = env.n_states
         n_a = env.act_dim
         max_effects = max(
@@ -160,12 +243,35 @@ class StrensBayesianDP:
         self.r_sums_sq[s, a] += float(reward) ** 2
 
     def _mean_rewards(self) -> np.ndarray:
-        means = np.full_like(self.r_sums, self.REWARD_PRIOR_MEAN)
+        if self.proper_reward_prior:
+            return (
+                self.r_sums + self.reward_prior_kappa * self.REWARD_PRIOR_MEAN
+            ) / (self.r_counts + self.reward_prior_kappa)
+        means = np.zeros_like(self.r_sums)
         observed = self.r_counts > 0
         means[observed] = self.r_sums[observed] / self.r_counts[observed]
         return means
 
     def _sample_rewards(self, rng: np.random.Generator) -> np.ndarray:
+        if self.proper_reward_prior:
+            counts = self.r_counts
+            kappa = self.reward_prior_kappa + counts
+            means = self._mean_rewards()
+            sample_means = np.divide(
+                self.r_sums, counts,
+                out=np.zeros_like(self.r_sums), where=counts > 0,
+            )
+            squared_deviations = np.maximum(
+                self.r_sums_sq - counts * sample_means**2, 0.0
+            )
+            beta = 0.5 * (
+                self.reward_prior_std**2 + squared_deviations
+                + self.reward_prior_kappa * counts / kappa
+                * (sample_means - self.REWARD_PRIOR_MEAN)**2
+            )
+            precision_gamma = rng.gamma(1.0 + counts / 2.0, scale=1.0)
+            return rng.normal(means, np.sqrt(beta / (precision_gamma * kappa)))
+
         means = self._mean_rewards()
         samples = np.empty_like(means)
         unobserved = self.r_counts == 0
@@ -182,7 +288,7 @@ class StrensBayesianDP:
                     size=sample_count,
                 )
             else:
-                # For ψ = 1/σ, the paper prior gives ψ² ~ Gamma(1, 2/σ₀²).
+                # For psi = 1/sigma, the paper prior gives psi^2 ~ Gamma(1, 2/sigma_0^2).
                 prior_precision_squared = rng.gamma(
                     shape=1.0,
                     scale=2.0 / self.reward_prior_std**2,
@@ -207,10 +313,7 @@ class StrensBayesianDP:
             precision = np.sqrt(
                 2.0
                 * precision_gamma
-                / (
-                    counts * sample_variances
-                    + self.reward_prior_std**2
-                )
+                / (counts * sample_variances + self.reward_prior_std**2)
             )
             sigma = 1.0 / precision
             samples[observed] = rng.normal(
@@ -218,6 +321,38 @@ class StrensBayesianDP:
                 sigma / np.sqrt(counts),
             )
         return samples
+
+    def _reward_report(self, sampled_rewards: np.ndarray) -> str:
+        observed_means = np.divide(
+            self.r_sums, self.r_counts,
+            out=np.zeros_like(self.r_sums), where=self.r_counts > 0,
+        )
+        dimension_names = ", ".join(self.env.state_space.dimension_names)
+        lines = [
+            "Sampled rewards use the state-action specific Strens model. "
+            f"Notation: <{dimension_names}>;<action U/D/L/R>.\n"
+            f"State-actions observed: {int(np.sum(self.r_counts > 0))} of "
+            f"{self.r_counts.size}; showing those with a sampled mean > "
+            f"{REWARD_REPORT_THRESHOLD:g}."
+        ]
+        for state_index, action in zip(
+            *np.nonzero(sampled_rewards > REWARD_REPORT_THRESHOLD)
+        ):
+            state = self.env.states[int(state_index)]
+            lines.append(
+                f"{compact_state_action((*state, int(action)))}"
+                f" | #obs={int(self.r_counts[state_index, action])}"
+                f" | obs μ={observed_means[state_index, action]:.3g}"
+                f" | samp μ={sampled_rewards[state_index, action]:.3g}"
+            )
+        return "\n".join(lines)
+
+    def sample_mdp_with_reward_report(
+        self,
+        rng: np.random.Generator,
+    ) -> tuple[np.ndarray, np.ndarray, str]:
+        p_model, r_model = self.sample_mdp(rng)
+        return p_model, r_model, self._reward_report(r_model)
 
     def sample_mdp(
         self,
@@ -238,7 +373,9 @@ class StrensBayesianDP:
         active = observed | new_effect
 
         weights = np.zeros_like(counts)
-        weights[active] = rng.gamma(counts[active] + 1.0, scale=1.0)
+        weights[active] = rng.gamma(
+            counts[active] + self.transition_concentration, scale=1.0
+        )
         p_model = weights / np.sum(weights, axis=2, keepdims=True)
         return p_model, self._sample_rewards(rng)
 
@@ -258,13 +395,16 @@ class StrensBayesianDP:
         unseen = support & ~observed
         unseen_count = int(np.sum(unseen))
         support_size = int(np.sum(observed)) + int(unseen_count > 0)
-        denominator = float(np.sum(counts)) + support_size
+        denominator = float(np.sum(counts)) + support_size * self.transition_concentration
         wall_effects = self.wall_effect_mask[state_index, action]
 
-        probability_mass = float(np.sum(counts[observed & wall_effects] + 1.0))
+        probability_mass = float(
+            np.sum(counts[observed & wall_effects] + self.transition_concentration)
+        )
         if unseen_count:
             probability_mass += (
-                float(np.sum(unseen & wall_effects)) / unseen_count
+                self.transition_concentration
+                * float(np.sum(unseen & wall_effects)) / unseen_count
             )
         return probability_mass / denominator
 
@@ -302,17 +442,20 @@ class StrensBayesianDP:
         unseen = self.effect_mask & ~observed
         unseen_count = np.sum(unseen, axis=2, keepdims=True)
         support_size = np.sum(observed, axis=2, keepdims=True) + (unseen_count > 0)
-        denominator = np.sum(counts, axis=2, keepdims=True) + support_size
+        denominator = (
+            np.sum(counts, axis=2, keepdims=True)
+            + support_size * self.transition_concentration
+        )
 
         p_mean = np.zeros_like(counts)
         observed_probabilities = np.divide(
-            counts + 1.0,
+            counts + self.transition_concentration,
             denominator,
             out=np.zeros_like(counts),
             where=observed & (denominator > 0),
         )
         unseen_probabilities = np.divide(
-            1.0,
+            self.transition_concentration,
             unseen_count * denominator,
             out=np.zeros_like(counts),
             where=unseen & (denominator > 0),
@@ -328,30 +471,24 @@ class StrensBayesianDP:
         tol: float = DP_TOLERANCE,
         max_iters: int = DP_MAX_ITERATIONS,
     ) -> tuple[np.ndarray, np.ndarray]:
+        if p_model.shape != self.effect_successors.shape:
+            p_model = np.broadcast_to(p_model, self.effect_successors.shape)
+        if r_model.shape != self.effect_successors.shape[:2]:
+            r_model = np.broadcast_to(r_model, self.effect_successors.shape[:2])
         if self._last_value_estimate is None:
             values = np.zeros(self.env.n_states, dtype=np.float64)
         else:
             values = self._last_value_estimate.copy()
-        self.last_solve_converged = False
-        self.last_solve_iterations = 0
-        for iteration in range(1, max_iters + 1):
-            successor_values = values[self.effect_successors]
-            q_table = r_model + self.gamma * np.sum(
-                p_model * successor_values,
-                axis=2,
+        values, q_table, self.last_solve_iterations, self.last_solve_converged = (
+            _solve_dp_kernel(
+                p_model,
+                r_model,
+                self.effect_successors,
+                values,
+                self.gamma,
+                tol,
+                max_iters,
             )
-            next_values = np.max(q_table, axis=1)
-            difference = float(np.max(np.abs(next_values - values)))
-            values = next_values
-            self.last_solve_iterations = iteration
-            if difference < tol:
-                self.last_solve_converged = True
-                break
-
-        successor_values = values[self.effect_successors]
-        q_table = r_model + self.gamma * np.sum(
-            p_model * successor_values,
-            axis=2,
         )
         self._last_value_estimate = values.copy()
         return values, q_table
@@ -361,6 +498,7 @@ class StrensBayesianDP:
         p_model: np.ndarray,
         q_table: np.ndarray,
     ) -> np.ndarray:
+        """Return long-run occupancy from the environment start state."""
         policy = np.argmax(q_table, axis=1)
         states = np.arange(self.env.n_states)
         successor_indices = self.effect_successors[states, policy]
@@ -377,11 +515,121 @@ class StrensBayesianDP:
                 successor_probabilities[state],
             )
 
-        system = transition_matrix.T - np.eye(self.env.n_states)
-        system[-1, :] = 1.0
-        right_hand_side = np.zeros(self.env.n_states, dtype=np.float64)
-        right_hand_side[-1] = 1.0
-        occupancy = np.linalg.solve(system, right_hand_side)
+        adjacency = [
+            np.flatnonzero(transition_matrix[state] > 0.0).tolist()
+            for state in states
+        ]
+        discovery_indices = np.full(self.env.n_states, -1, dtype=np.int64)
+        low_links = np.zeros(self.env.n_states, dtype=np.int64)
+        stack: list[int] = []
+        on_stack = np.zeros(self.env.n_states, dtype=bool)
+        components: list[list[int]] = []
+        next_discovery_index = 0
+
+        for root in states:
+            if discovery_indices[root] != -1:
+                continue
+            state = int(root)
+            discovery_indices[state] = low_links[state] = next_discovery_index
+            next_discovery_index += 1
+            stack.append(state)
+            on_stack[state] = True
+            traversal = [(state, iter(adjacency[state]))]
+            while traversal:
+                state, successors = traversal[-1]
+                successor = next(successors, None)
+                if successor is not None:
+                    if discovery_indices[successor] == -1:
+                        discovery_indices[successor] = low_links[successor] = (
+                            next_discovery_index
+                        )
+                        next_discovery_index += 1
+                        stack.append(successor)
+                        on_stack[successor] = True
+                        traversal.append((successor, iter(adjacency[successor])))
+                    elif on_stack[successor]:
+                        low_links[state] = min(
+                            low_links[state], discovery_indices[successor]
+                        )
+                    continue
+
+                if low_links[state] == discovery_indices[state]:
+                    component = []
+                    while True:
+                        member = stack.pop()
+                        on_stack[member] = False
+                        component.append(member)
+                        if member == state:
+                            break
+                    components.append(component)
+                traversal.pop()
+                if traversal:
+                    parent = traversal[-1][0]
+                    low_links[parent] = min(low_links[parent], low_links[state])
+
+        component_ids = np.empty(self.env.n_states, dtype=np.int64)
+        for component_id, component in enumerate(components):
+            component_ids[component] = component_id
+        recurrent_components = [
+            component
+            for component_id, component in enumerate(components)
+            if all(
+                component_ids[successor] == component_id
+                for state in component
+                for successor in adjacency[state]
+            )
+        ]
+        recurrent_states = {
+            state for component in recurrent_components for state in component
+        }
+        transient_states = np.asarray(
+            [state for state in states if state not in recurrent_states],
+            dtype=np.int64,
+        )
+        initial_state = self.env.pos_to_idx(self.env.start_state)
+        recurrent_weights = np.zeros(len(recurrent_components), dtype=np.float64)
+        if initial_state in recurrent_states:
+            recurrent_weights[
+                next(
+                    index
+                    for index, component in enumerate(recurrent_components)
+                    if initial_state in component
+                )
+            ] = 1.0
+        else:
+            transient_matrix = transition_matrix[
+                np.ix_(transient_states, transient_states)
+            ]
+            absorption_matrix = np.column_stack(
+                [
+                    np.sum(
+                        transition_matrix[
+                            np.ix_(transient_states, component)
+                        ],
+                        axis=1,
+                    )
+                    for component in recurrent_components
+                ]
+            )
+            absorption_probabilities = np.linalg.solve(
+                np.eye(len(transient_states)) - transient_matrix,
+                absorption_matrix,
+            )
+            initial_row = int(np.flatnonzero(transient_states == initial_state)[0])
+            recurrent_weights = absorption_probabilities[initial_row]
+
+        occupancy = np.zeros(self.env.n_states, dtype=np.float64)
+        for weight, component in zip(recurrent_weights, recurrent_components):
+            component_states = np.asarray(component, dtype=np.int64)
+            component_transition = transition_matrix[
+                np.ix_(component_states, component_states)
+            ]
+            system = component_transition.T - np.eye(len(component_states))
+            system[-1, :] = 1.0
+            right_hand_side = np.zeros(len(component_states), dtype=np.float64)
+            right_hand_side[-1] = 1.0
+            component_occupancy = np.linalg.solve(system, right_hand_side)
+            occupancy[component_states] += weight * component_occupancy
 
         if np.any(occupancy < -1e-10):
             raise RuntimeError("Stationary state occupancy has negative probabilities.")

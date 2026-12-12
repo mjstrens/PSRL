@@ -24,6 +24,7 @@ class DeardenMazeEnv:
     }
     ROWS = 6
     COLS = 7
+    BIG_MAZE_SCALE = 3
     WALLS = {
         (0, 1), (1, 1),
         (0, 4), (1, 4),
@@ -45,16 +46,31 @@ class DeardenMazeEnv:
         seed: int = 42,
         neighbors_only: bool = True,
         include_wall_states: bool = False,
+        big_maze: bool = False,
     ):
-        self.rows = self.ROWS
-        self.cols = self.COLS
+        if big_maze and not neighbors_only:
+            raise ValueError("Big Maze requires immediate-neighbour successors.")
+        self.big_maze = bool(big_maze)
+        self.scale = self.BIG_MAZE_SCALE if self.big_maze else 1
+        scale = self.scale
+        self.rows = self.ROWS * scale
+        self.cols = self.COLS * scale
         self.slip_prob = float(np.clip(slip_prob, 0.0, 0.5))
         self.neighbors_only = bool(neighbors_only)
         self.include_wall_states = bool(include_wall_states)
         self.rng = np.random.default_rng(seed)
         self.start = (0, 0)
-        self.goal = (0, 6)
-        self.walls = set(self.WALLS)
+        self.goal = (0, self.cols - 1)
+        self.walls = {
+            (row * scale + dr, col * scale + dc)
+            for row, col in self.WALLS
+            for dr in range(scale)
+            for dc in range(scale)
+        }
+        self.flag_locations = {
+            (row * scale + scale // 2, col * scale + scale // 2): flag
+            for (row, col), flag in self.FLAG_LOCATIONS.items()
+        }
         self.locations = [
             (r, c)
             for r in range(self.rows)
@@ -79,7 +95,7 @@ class DeardenMazeEnv:
         self.start_state = self.state_from_flag_mask(*self.start, 0)
         self.pos = self.start_state
         self.steps = 0
-        self.successors = self._build_successors()
+        self.successors, self.reset_successors = self._build_successors()
         self.last_goal_state = None
 
     @property
@@ -162,7 +178,7 @@ class DeardenMazeEnv:
     ) -> tuple[int, ...]:
         flags = list(state[2:])
         if destination != state[:2]:
-            flag_index = self.FLAG_LOCATIONS.get(state[:2])
+            flag_index = self.flag_locations.get(state[:2])
             if flag_index is not None:
                 flags[flag_index] = 1
         return (*destination, *flags)
@@ -188,15 +204,21 @@ class DeardenMazeEnv:
         dr, dc = self.DELTAS[action]
         return (r + dr, c + dc) in self.walls
 
-    def _build_successors(self) -> list[list[tuple[int, ...]]]:
+    def _build_successors(
+        self,
+    ) -> tuple[list[list[tuple[int, ...]]], list[list[tuple[bool, ...]]]]:
         successors = []
+        reset_successors = []
         for state in self.states:
             if state[:2] == self.goal:
                 allowable = (self.pos_to_idx(self.start_state),)
+                allowable_resets = (True,)
             elif not self.neighbors_only:
                 allowable = tuple(range(self.n_states))
+                allowable_resets = (False,) * self.n_states
             else:
                 possible_successors = [self.pos_to_idx(state)]
+                possible_resets = [False]
                 for direction in range(self.act_dim):
                     r, c = state[:2]
                     dr, dc = self.DELTAS[direction]
@@ -211,12 +233,21 @@ class DeardenMazeEnv:
                         )
                     else:
                         successor = self._move(state, direction)
+                    is_reset = successor[:2] == self.goal
                     if successor[:2] == self.goal:
                         successor = self.start_state
-                    possible_successors.append(self.pos_to_idx(successor))
-                allowable = tuple(dict.fromkeys(possible_successors))
+                    successor_index = self.pos_to_idx(successor)
+                    if successor_index in possible_successors:
+                        existing_index = possible_successors.index(successor_index)
+                        possible_resets[existing_index] |= is_reset
+                    else:
+                        possible_successors.append(successor_index)
+                        possible_resets.append(is_reset)
+                allowable = tuple(possible_successors)
+                allowable_resets = tuple(possible_resets)
             successors.append([allowable] * self.act_dim)
-        return successors
+            reset_successors.append([allowable_resets] * self.act_dim)
+        return successors, reset_successors
 
     def reset(self) -> tuple[int, ...]:
         self.pos = self.start_state

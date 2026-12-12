@@ -1,51 +1,106 @@
 from __future__ import annotations
 
+import math
 import numpy as np
 
 from bayesian_dp import (
+    DEFAULT_REWARD_PRIOR_KAPPA,
     DEFAULT_REWARD_PRIOR_STD,
+    DEFAULT_TRANSITION_CONCENTRATION,
     DEFAULT_ZERO_REWARD_PROBABILITY,
     StrensBayesianDP,
 )
 from environment import DeardenMazeEnv
+from pooled_mdp import PooledStrensBayesianDP
 from rendering import MAX_DISPLAYED_TRAJECTORIES
 
 HYPOTHESIS_RESAMPLE_INTERVAL = 24
 DEFAULT_EPISODE_STEP_LIMIT = 0
+Q_VALUE_NOISE_STD = 1e-6
+
+
+def _noisy_greedy_action(
+    q_values: np.ndarray,
+    rng: np.random.Generator,
+) -> int:
+    noisy_q_values = q_values + rng.normal(
+        0.0,
+        Q_VALUE_NOISE_STD,
+        size=q_values.shape,
+    )
+    return int(np.argmax(noisy_q_values))
 
 
 def init_session(
     gamma: float = 0.99,
     seed: int = 7,
     neighbors_only: bool = True,
-    zero_reward_probability: float = DEFAULT_ZERO_REWARD_PROBABILITY,
     episode_step_limit: int = DEFAULT_EPISODE_STEP_LIMIT,
     reward_prior_std: float = DEFAULT_REWARD_PRIOR_STD,
+    zero_reward_probability: float = DEFAULT_ZERO_REWARD_PROBABILITY,
     include_wall_states: bool = False,
+    posterior_model: str = "tabular",
+    transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+    alpha_shared: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+    alpha_specific: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+    proper_reward_prior: bool = False,
+    reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
+    big_maze: bool = False,
 ):
+    for name, value in (
+        ("transition_concentration", transition_concentration),
+        ("alpha_shared", alpha_shared),
+        ("alpha_specific", alpha_specific),
+    ):
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"{name} must be greater than 0.")
     env = DeardenMazeEnv(
         slip_prob=0.1,
         seed=seed,
         neighbors_only=neighbors_only,
         include_wall_states=include_wall_states,
+        big_maze=big_maze,
     )
-    agent = StrensBayesianDP(
-        env=env,
-        gamma=float(gamma),
-        zero_reward_probability=zero_reward_probability,
-        reward_prior_std=reward_prior_std,
-    )
+    agent_options = {
+        "env": env,
+        "gamma": float(gamma),
+        "reward_prior_std": reward_prior_std,
+        "zero_reward_probability": zero_reward_probability,
+        "proper_reward_prior": proper_reward_prior,
+        "reward_prior_kappa": reward_prior_kappa,
+    }
+    if posterior_model == "tabular":
+        agent = StrensBayesianDP(
+            **agent_options,
+            transition_concentration=transition_concentration,
+        )
+    elif posterior_model == "pooled":
+        agent = PooledStrensBayesianDP(
+            **agent_options,
+            alpha_shared=alpha_shared,
+            alpha_specific=alpha_specific,
+        )
+    else:
+        raise ValueError(f"Unknown posterior model: {posterior_model}")
     env.reset()
     return {
         "env": env,
         "agent": agent,
         "rng": np.random.default_rng(seed),
         "rollout_rng": np.random.default_rng(seed + 1),
+        "policy_rng": np.random.default_rng(seed + 2),
         "gamma": float(gamma),
         "neighbors_only": bool(neighbors_only),
         "include_wall_states": bool(include_wall_states),
-        "zero_reward_probability": float(zero_reward_probability),
+        "big_maze": bool(big_maze),
+        "posterior_model": posterior_model,
+        "transition_concentration": float(transition_concentration),
+        "alpha_shared": float(alpha_shared),
+        "alpha_specific": float(alpha_specific),
         "reward_prior_std": float(reward_prior_std),
+        "zero_reward_probability": float(zero_reward_probability),
+        "proper_reward_prior": bool(proper_reward_prior),
+        "reward_prior_kappa": float(reward_prior_kappa),
         "episode_step_limit": int(episode_step_limit),
         "total_steps": 0,
         "training_reward": 0.0,
@@ -56,10 +111,13 @@ def init_session(
         "episode_steps": 0,
         "trajectory_history": [],
         "active_trajectory": [env.start_state],
-        "steps_since_hypothesis": HYPOTHESIS_RESAMPLE_INTERVAL,
+        "steps_since_hypothesis": HYPOTHESIS_RESAMPLE_INTERVAL * env.scale,
         "hypothesis_q_table": None,
         "hypothesis_value_table": None,
         "hypothesis_wall_probabilities": None,
+        "training_sampled_rewards": None,
+        "reward_hypothesis_rewards": None,
+        "reward_hypothesis_histogram": None,
         "wall_transition_probability_sampled_sum": 0.0,
         "wall_transition_probability_posterior_sum": 0.0,
         "wall_transition_probability_count": 0,
@@ -105,49 +163,58 @@ def _advance_training_step(session: dict) -> dict:
     env = session["env"]
     agent = session["agent"]
     rng = session["rng"]
+    policy_rng = session["policy_rng"]
     trajectory = session["active_trajectory"]
     q_table = session["hypothesis_q_table"]
     value_table = session["hypothesis_value_table"]
     wall_probabilities = session.get("hypothesis_wall_probabilities")
     steps_since_hypothesis = session["steps_since_hypothesis"]
+    resample_interval = HYPOTHESIS_RESAMPLE_INTERVAL * env.scale
     episode_steps = session["episode_steps"]
 
     state = env.pos
+    track_walls = bool(session["include_wall_states"])
     if (
         q_table is None
-        or wall_probabilities is None
-        or steps_since_hypothesis >= HYPOTHESIS_RESAMPLE_INTERVAL
+        or (track_walls and wall_probabilities is None)
+        or steps_since_hypothesis >= resample_interval
     ):
         p_model, r_model = agent.sample_mdp(rng)
-        contributions = agent.sampled_reward_contributions_by_wall_transition(
-            p_model,
-            r_model,
-        )
-        for category, contribution in contributions.items():
-            session["hypothetical_reward_contributions"][category] += contribution
-        session["hypothetical_reward_hypothesis_count"] += 1
+        if track_walls:
+            contributions = agent.sampled_reward_contributions_by_wall_transition(
+                p_model,
+                r_model,
+            )
+            for category, contribution in contributions.items():
+                session["hypothetical_reward_contributions"][category] += contribution
+            session["hypothetical_reward_hypothesis_count"] += 1
+            wall_probabilities = agent.wall_transition_probabilities(p_model)
         value_table, q_table = agent.solve_dp(p_model, r_model)
-        wall_probabilities = agent.wall_transition_probabilities(p_model)
+        session["training_sampled_rewards"] = r_model
         steps_since_hypothesis = 0
 
     state_index = env.pos_to_idx(state)
-    action = int(np.argmax(q_table[state_index]))
+    action = _noisy_greedy_action(q_table[state_index], policy_rng)
     greedy_wall_attempt = env.would_action_hit_wall(state, action)
     session["greedy_action_count"] += 1
     if greedy_wall_attempt:
         session["greedy_wall_attempt_count"] += 1
-    sampled_wall_probability = float(wall_probabilities[state_index, action])
-    posterior_wall_probability = agent.posterior_mean_wall_transition_probability(
-        state_index,
-        action,
-    )
+    sampled_wall_probability = 0.0
+    posterior_wall_probability = 0.0
+    if track_walls:
+        sampled_wall_probability = float(wall_probabilities[state_index, action])
+        posterior_wall_probability = agent.posterior_mean_wall_transition_probability(
+            state_index,
+            action,
+        )
     next_state, reward, goal_reached = env.step(action)
     agent.update_model(state, action, next_state, reward, goal_reached)
-    session["wall_transition_probability_sampled_sum"] += sampled_wall_probability
-    session["wall_transition_probability_posterior_sum"] += posterior_wall_probability
-    session["wall_transition_probability_count"] += 1
-    session["last_wall_transition_probability_sampled"] = sampled_wall_probability
-    session["last_wall_transition_probability_posterior"] = posterior_wall_probability
+    if track_walls:
+        session["wall_transition_probability_sampled_sum"] += sampled_wall_probability
+        session["wall_transition_probability_posterior_sum"] += posterior_wall_probability
+        session["wall_transition_probability_count"] += 1
+        session["last_wall_transition_probability_sampled"] = sampled_wall_probability
+        session["last_wall_transition_probability_posterior"] = posterior_wall_probability
 
     completed_episode = False
     completed_episode_steps = 0
@@ -172,7 +239,7 @@ def _advance_training_step(session: dict) -> dict:
         episode_steps = 0
         q_table = None
         value_table = None
-        steps_since_hypothesis = HYPOTHESIS_RESAMPLE_INTERVAL
+        steps_since_hypothesis = resample_interval
         completion_reason = "goal"
     else:
         trajectory.append(next_state)
@@ -200,7 +267,7 @@ def _advance_training_step(session: dict) -> dict:
             episode_steps = 0
             q_table = None
             value_table = None
-            steps_since_hypothesis = HYPOTHESIS_RESAMPLE_INTERVAL
+            steps_since_hypothesis = resample_interval
             completion_reason = f"{episode_step_limit}-step timeout"
 
     if completed_episode:

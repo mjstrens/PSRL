@@ -1,15 +1,28 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+import math
+from threading import RLock
+
 import gradio as gr
 import numpy as np
 
-from bayesian_dp import DEFAULT_REWARD_PRIOR_STD, DEFAULT_ZERO_REWARD_PROBABILITY
+from bayesian_dp import (
+    DEFAULT_REWARD_PRIOR_KAPPA,
+    DEFAULT_REWARD_PRIOR_STD,
+    DEFAULT_TRANSITION_CONCENTRATION,
+    DEFAULT_ZERO_REWARD_PROBABILITY,
+)
 from environment import DeardenMazeEnv
+from pooled_mdp import PooledStrensBayesianDP
 from rendering import (
     DEFAULT_COLORMAP,
     MOST_VISITED_FLAG_STATES,
+    REWARD_RATE_STEPS,
+    _render_learning_curve,
     _render_current_charts,
     render_observed_movement_heatmaps,
+    render_sampled_reward_histogram,
 )
 from training import (
     DEFAULT_EPISODE_STEP_LIMIT,
@@ -17,8 +30,127 @@ from training import (
     _average_episode_duration_statistics,
     _advance_training_step,
     _greedy_wall_attempt_statistics,
+    _noisy_greedy_action,
     init_session,
 )
+
+PROPER_REWARD_PRIOR_STD = 0.01
+BIG_MAZE_DEFAULT_GAMMA = 0.995
+BIG_MAZE_DEFAULT_REWARD_PRIOR_STD = 0.005
+FLAG_STATE_CHOICES = [
+    ("Most visited (posterior-mean occupancy)", MOST_VISITED_FLAG_STATES),
+    ("No flags (000)", 0),
+    ("South flag (001)", 1),
+    ("North flag (010)", 2),
+    ("North + South (011)", 3),
+    ("East flag (100)", 4),
+    ("East + South (101)", 5),
+    ("North + East (110)", 6),
+    ("All flags (111)", 7),
+]
+
+
+class ChartSettings:
+    def __init__(
+        self, reward: bool = False, movement: bool = True, interval: int = 10,
+        expected: bool = True, trajectory: bool = True,
+    ):
+        self.reward = reward
+        self.movement = movement
+        self.interval = interval
+        self.expected = expected
+        self.trajectory = trajectory
+        self.lock = RLock()
+
+    def __deepcopy__(self, memo):
+        copied = ChartSettings(self.reward, self.movement, self.interval, self.expected, self.trajectory)
+        memo[id(self)] = copied
+        return copied
+
+
+def _chart_lock(settings: ChartSettings | None):
+    return settings.lock if settings is not None else nullcontext()
+
+
+def _movement_chart(agent, settings: ChartSettings | None):
+    if settings is not None and not settings.movement:
+        return gr.skip()
+    return render_observed_movement_heatmaps(agent)
+
+
+def _reward_chart(session: dict, settings: ChartSettings | None):
+    if settings is not None and not settings.reward:
+        return gr.skip()
+    rewards = session["reward_hypothesis_rewards"]
+    histogram = render_sampled_reward_histogram(rewards) if rewards is not None else None
+    session["reward_hypothesis_histogram"] = histogram
+    return histogram
+
+
+def _visible_charts(session: dict, flag_state: int, settings: ChartSettings | None):
+    if settings is None:
+        return _render_current_charts(session, DEFAULT_COLORMAP, flag_state)
+    expected, trajectory, performance = _render_current_charts(
+        session, DEFAULT_COLORMAP, flag_state,
+        show_expected=settings.expected, show_trajectory=settings.trajectory,
+    )
+    return (
+        expected if settings.expected else gr.skip(),
+        trajectory if settings.trajectory else gr.skip(),
+        performance,
+    )
+
+
+def set_expected_chart_visibility(
+    show: bool, settings: ChartSettings, session: dict | None, flag_state: int,
+):
+    with settings.lock:
+        settings.expected = bool(show)
+        if not show or session is None:
+            return gr.update(visible=bool(show)), gr.skip()
+        image, _, _ = _render_current_charts(
+            session, DEFAULT_COLORMAP, flag_state, show_expected=True, show_trajectory=False,
+        )
+        return gr.update(visible=True), image
+
+
+def set_trajectory_chart_visibility(
+    show: bool, settings: ChartSettings, session: dict | None, flag_state: int,
+):
+    with settings.lock:
+        settings.trajectory = bool(show)
+        if not show or session is None:
+            return gr.update(visible=bool(show)), gr.skip()
+        _, image, _ = _render_current_charts(
+            session, DEFAULT_COLORMAP, flag_state, show_expected=False, show_trajectory=True,
+        )
+        return gr.update(visible=True), image
+
+
+def set_reward_chart_visibility(show: bool, settings: ChartSettings, session: dict | None):
+    with settings.lock:
+        settings.reward = bool(show)
+        if not show:
+            return gr.update(visible=False)
+        return gr.update(visible=True, value=_reward_chart(session, settings) if session else None)
+
+
+def set_movement_chart_visibility(show: bool, settings: ChartSettings, session: dict | None):
+    with settings.lock:
+        settings.movement = bool(show)
+        if not show:
+            return gr.update(visible=False)
+        return gr.update(
+            visible=True,
+            value=_movement_chart(session["agent"], settings) if session else None,
+        )
+
+
+def set_chart_interval(interval: int | float | None, settings: ChartSettings):
+    if interval is None or not math.isfinite(interval) or interval < 1 or int(interval) != interval:
+        raise gr.Error("Chart update interval must be a positive whole number.")
+    with settings.lock:
+        settings.interval = int(interval)
 
 
 def _flag_state_description(flag_state: int) -> str:
@@ -79,30 +211,50 @@ def _average_episode_duration_summary(session: dict) -> str:
 
 def reset_agent(
     gamma: float,
+    posterior_model: str,
     flag_state: int,
     neighbors_only: bool,
     include_wall_states: bool,
-    zero_reward_probability: float,
     reward_prior_std: float,
+    zero_reward_probability: float,
     episode_step_limit: int,
+    transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+    alpha_shared: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+    alpha_specific: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+    proper_reward_prior: bool = False,
+    reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
+    big_maze: bool = False,
+    chart_settings: ChartSettings | None = None,
 ):
     new_session = init_session(
         gamma,
         neighbors_only=neighbors_only,
         include_wall_states=include_wall_states,
-        zero_reward_probability=zero_reward_probability,
         episode_step_limit=episode_step_limit,
         reward_prior_std=reward_prior_std,
+        zero_reward_probability=zero_reward_probability,
+        posterior_model=posterior_model,
+        transition_concentration=transition_concentration,
+        alpha_shared=alpha_shared,
+        alpha_specific=alpha_specific,
+        proper_reward_prior=proper_reward_prior,
+        reward_prior_kappa=reward_prior_kappa,
+        big_maze=big_maze,
     )
-    combined_img, trajectory_img, learning_curve = _render_current_charts(
-        new_session,
-        DEFAULT_COLORMAP,
-        flag_state,
-    )
+    with _chart_lock(chart_settings):
+        combined_img, trajectory_img, learning_curve = _visible_charts(
+            new_session, flag_state, chart_settings,
+        )
+        movement = _movement_chart(new_session["agent"], chart_settings)
     status = (
-        f"Reset to the Dearden Maze environment: 33 walkable locations, 3 flags, 0.1 slip; "
-        f"gamma={float(gamma):g}, P(reward=0)={zero_reward_probability:.0%}, "
-        f"reward prior sigma_0={float(reward_prior_std):g}, "
+        f"Reset to the Dearden Maze environment using the {posterior_model} posterior: "
+        f"{new_session['env'].rows}×{new_session['env'].cols}, "
+        f"{new_session['env'].rows * new_session['env'].cols - len(new_session['env'].walls)} walkable locations, "
+        f"3 flags, 0.1 slip; "
+        f"gamma={float(gamma):g}, "
+        f"reward prior sigma_0={float(reward_prior_std):g}, P(reward=0)={float(zero_reward_probability):.0%}, "
+        f"reward model={'proper' if proper_reward_prior else 'legacy'}, "
+        f"kappa_0={float(reward_prior_kappa):g}, "
         f"wall states={'included' if include_wall_states else 'excluded'}, "
         f"episode timeout={'off' if int(episode_step_limit) == 0 else f'{int(episode_step_limit)} moves'}, "
         f"{_flag_state_description(flag_state)}."
@@ -113,35 +265,52 @@ def reset_agent(
         trajectory_img,
         status,
         learning_curve,
-        render_observed_movement_heatmaps(new_session["agent"]),
+        movement,
+        new_session["reward_hypothesis_histogram"],
     )
 
 def run_training(
     gamma: float,
+    posterior_model: str,
     flag_state: int,
     neighbors_only: bool,
     include_wall_states: bool,
-    zero_reward_probability: float,
     reward_prior_std: float,
+    zero_reward_probability: float,
     episode_step_limit: int,
     session: dict | None,
+    transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+    alpha_shared: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+    alpha_specific: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+    proper_reward_prior: bool = False,
+    reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
+    big_maze: bool = False,
+    chart_settings: ChartSettings | None = None,
 ):
     if (
         session is None
         or abs(session["gamma"] - float(gamma)) > 1e-9
+        or session.get("posterior_model", "tabular") != posterior_model
+        or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
+        != float(transition_concentration)
+        or session.get("alpha_shared", PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED)
+        != float(alpha_shared)
+        or session.get("alpha_specific", PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC)
+        != float(alpha_specific)
+        or session.get("proper_reward_prior", False) != bool(proper_reward_prior)
+        or session.get("reward_prior_kappa", DEFAULT_REWARD_PRIOR_KAPPA)
+        != float(reward_prior_kappa)
         or session.get("neighbors_only", True) != bool(neighbors_only)
         or session.get("include_wall_states", False) != bool(include_wall_states)
-        or abs(
-            session.get(
-                "zero_reward_probability",
-                DEFAULT_ZERO_REWARD_PROBABILITY,
-            )
-            - float(zero_reward_probability)
-        )
-        > 1e-12
+        or session.get("big_maze", False) != bool(big_maze)
         or abs(
             session.get("reward_prior_std", DEFAULT_REWARD_PRIOR_STD)
             - float(reward_prior_std)
+        )
+        > 1e-12
+        or abs(
+            session.get("zero_reward_probability", DEFAULT_ZERO_REWARD_PROBABILITY)
+            - float(zero_reward_probability)
         )
         > 1e-12
         or session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT)
@@ -151,44 +320,62 @@ def run_training(
             gamma,
             neighbors_only=neighbors_only,
             include_wall_states=include_wall_states,
-            zero_reward_probability=zero_reward_probability,
             episode_step_limit=episode_step_limit,
             reward_prior_std=reward_prior_std,
+            zero_reward_probability=zero_reward_probability,
+            posterior_model=posterior_model,
+            transition_concentration=transition_concentration,
+            alpha_shared=alpha_shared,
+            alpha_specific=alpha_specific,
+            proper_reward_prior=proper_reward_prior,
+            reward_prior_kappa=reward_prior_kappa,
+            big_maze=big_maze,
         )
+        yield (session, gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), None)
 
     while True:
-        step_result = _advance_training_step(session)
+        with _chart_lock(chart_settings):
+            step_result = _advance_training_step(session)
+            if step_result["episode_complete"]:
+                session["reward_hypothesis_rewards"] = session["training_sampled_rewards"]
+                total_observations = int(np.sum(session["agent"].r_counts))
+                episode_count = len(session["episode_returns"])
+                refresh = chart_settings is None or episode_count % chart_settings.interval == 0
+                if refresh:
+                    combined_img, trajectory_img, learning_curve = _visible_charts(
+                        session, flag_state, chart_settings,
+                    )
+                    movement = _movement_chart(session["agent"], chart_settings)
+                    histogram = _reward_chart(session, chart_settings)
+                else:
+                    combined_img, trajectory_img = gr.skip(), gr.skip()
+                    learning_curve = _render_learning_curve(
+                        session["episode_returns"],
+                        session["episode_lengths"],
+                        REWARD_RATE_STEPS * session["env"].scale,
+                    )
+                    movement, histogram = gr.skip(), gr.skip()
+                status = (
+                    f"Episode {episode_count} complete "
+                    f"({step_result['completion_reason']}) | "
+                    f"Episode moves: {step_result['episode_steps']}/"
+                    f"{int(episode_step_limit) or 'no-limit'} | "
+                    f"{_average_episode_duration_summary(session)} | "
+                    f"Return: {session['episode_returns'][-1]:.2f} | "
+                    f"Steps: {session['total_steps']:,} | "
+                    f"Accumulated reward: {session['training_reward']:.2f} | "
+                    f"Goals: {session['goals_reached']} | "
+                    f"{total_observations:,} transitions observed"
+                    f"{_wall_statistics_suffix(session)}"
+                )
+                output = (
+                    session, combined_img, trajectory_img, status,
+                    learning_curve, movement, histogram,
+                )
         if step_result["episode_complete"]:
-            combined_img, trajectory_img, learning_curve = _render_current_charts(
-                session,
-                DEFAULT_COLORMAP,
-                flag_state,
-            )
-            total_observations = int(np.sum(session["agent"].r_counts))
-            episode_count = len(session["episode_returns"])
-            status = (
-                f"Episode {episode_count} complete "
-                f"({step_result['completion_reason']}) | "
-                f"Episode moves: {step_result['episode_steps']}/"
-                f"{int(episode_step_limit) or 'no-limit'} | "
-                f"{_average_episode_duration_summary(session)} | "
-                f"Return: {session['episode_returns'][-1]:.2f} | "
-                f"Steps: {session['total_steps']:,} | "
-                f"Accumulated reward: {session['training_reward']:.2f} | "
-                f"Goals: {session['goals_reached']} | "
-                f"{total_observations:,} transitions observed"
-                f"{_wall_statistics_suffix(session)}"
-            )
-            yield (
-                session,
-                combined_img,
-                trajectory_img,
-                status,
-                learning_curve,
-                render_observed_movement_heatmaps(session["agent"]),
-            )
+            yield output
 
-def stop_training(session: dict | None):
+def stop_training(session: dict | None, chart_settings: ChartSettings | None = None):
     if session is None:
         return (
             session,
@@ -197,53 +384,72 @@ def stop_training(session: dict | None):
             "No training session is available to stop.",
             gr.skip(),
             gr.skip(),
+            gr.skip(),
         )
 
-    total_observations = int(np.sum(session["agent"].r_counts))
-    status = (
-        f"Training paused at step {session['total_steps']:,} | "
-        f"Episode progress: {session['episode_steps']}/"
-        f"{session.get('episode_step_limit', 0) or 'no-limit'} moves | "
-        f"{_average_episode_duration_summary(session)} | "
-        f"Accumulated reward: {session['training_reward']:.2f}; "
-        f"{total_observations:,} transitions observed"
-        f"{_wall_statistics_suffix(session)}"
-    )
-    return (
-        session,
-        gr.skip(),
-        gr.skip(),
-        status,
-        gr.skip(),
-        render_observed_movement_heatmaps(session["agent"]),
-    )
+    with _chart_lock(chart_settings):
+        total_observations = int(np.sum(session["agent"].r_counts))
+        status = (
+            f"Training paused at step {session['total_steps']:,} | "
+            f"Episode progress: {session['episode_steps']}/"
+            f"{session.get('episode_step_limit', 0) or 'no-limit'} moves | "
+            f"{_average_episode_duration_summary(session)} | "
+            f"Accumulated reward: {session['training_reward']:.2f}; "
+            f"{total_observations:,} transitions observed"
+            f"{_wall_statistics_suffix(session)}"
+        )
+        return (
+            session,
+            gr.skip(),
+            gr.skip(),
+            status,
+            gr.skip(),
+            _movement_chart(session["agent"], chart_settings),
+            gr.skip(),
+        )
 
 def run_rollout(
     gamma: float,
+    posterior_model: str,
     flag_state: int,
     neighbors_only: bool,
     include_wall_states: bool,
-    zero_reward_probability: float,
     reward_prior_std: float,
+    zero_reward_probability: float,
     episode_step_limit: int,
     session: dict | None,
+    transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+    alpha_shared: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+    alpha_specific: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+    proper_reward_prior: bool = False,
+    reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
+    big_maze: bool = False,
+    chart_settings: ChartSettings | None = None,
 ):
     if (
         session is None
         or abs(session["gamma"] - float(gamma)) > 1e-9
+        or session.get("posterior_model", "tabular") != posterior_model
+        or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
+        != float(transition_concentration)
+        or session.get("alpha_shared", PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED)
+        != float(alpha_shared)
+        or session.get("alpha_specific", PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC)
+        != float(alpha_specific)
+        or session.get("proper_reward_prior", False) != bool(proper_reward_prior)
+        or session.get("reward_prior_kappa", DEFAULT_REWARD_PRIOR_KAPPA)
+        != float(reward_prior_kappa)
         or session.get("neighbors_only", True) != bool(neighbors_only)
         or session.get("include_wall_states", False) != bool(include_wall_states)
-        or abs(
-            session.get(
-                "zero_reward_probability",
-                DEFAULT_ZERO_REWARD_PROBABILITY,
-            )
-            - float(zero_reward_probability)
-        )
-        > 1e-12
+        or session.get("big_maze", False) != bool(big_maze)
         or abs(
             session.get("reward_prior_std", DEFAULT_REWARD_PRIOR_STD)
             - float(reward_prior_std)
+        )
+        > 1e-12
+        or abs(
+            session.get("zero_reward_probability", DEFAULT_ZERO_REWARD_PROBABILITY)
+            - float(zero_reward_probability)
         )
         > 1e-12
         or session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT)
@@ -253,36 +459,61 @@ def run_rollout(
             gamma,
             neighbors_only=neighbors_only,
             include_wall_states=include_wall_states,
-            zero_reward_probability=zero_reward_probability,
             episode_step_limit=episode_step_limit,
             reward_prior_std=reward_prior_std,
+            zero_reward_probability=zero_reward_probability,
+            posterior_model=posterior_model,
+            transition_concentration=transition_concentration,
+            alpha_shared=alpha_shared,
+            alpha_specific=alpha_specific,
+            proper_reward_prior=proper_reward_prior,
+            reward_prior_kappa=reward_prior_kappa,
+            big_maze=big_maze,
         )
 
     agent = session["agent"]
     rng = session["rollout_rng"]
+    policy_rng = session["policy_rng"]
     rollout_env = DeardenMazeEnv(
         seed=int(rng.integers(0, 2**32 - 1)),
         neighbors_only=neighbors_only,
         include_wall_states=include_wall_states,
+        big_maze=big_maze,
     )
     trajectory = [rollout_env.pos]
     total_reward = 0.0
     rollout_steps = 0
     episode_moves = 0
-    steps_since_hypothesis = HYPOTHESIS_RESAMPLE_INTERVAL
+    resample_interval = HYPOTHESIS_RESAMPLE_INTERVAL * rollout_env.scale
+    steps_since_hypothesis = resample_interval
     q_table = None
     value_table = None
     completion_reason = ""
 
     while True:
         state = rollout_env.pos
-        if q_table is None or steps_since_hypothesis >= HYPOTHESIS_RESAMPLE_INTERVAL:
-            p_model, r_model = agent.sample_mdp(rng)
-            value_table, q_table = agent.solve_dp(p_model, r_model)
-            steps_since_hypothesis = 0
+        if q_table is None or steps_since_hypothesis >= resample_interval:
+            initial_sample = q_table is None
+            with _chart_lock(chart_settings):
+                p_model, r_model = agent.sample_mdp(rng)
+                value_table, q_table = agent.solve_dp(p_model, r_model)
+                steps_since_hypothesis = 0
+                if initial_sample:
+                    session["reward_hypothesis_rewards"] = r_model
+                    histogram = _reward_chart(session, chart_settings)
+            if initial_sample:
+                yield (
+                    session,
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    gr.skip(),
+                    histogram,
+                )
 
         s_idx = rollout_env.pos_to_idx(state)
-        action = int(np.argmax(q_table[s_idx]))
+        action = _noisy_greedy_action(q_table[s_idx], policy_rng)
         next_state, reward, goal_reached = rollout_env.step(action)
         total_reward += reward
         rollout_steps += 1
@@ -291,9 +522,6 @@ def run_rollout(
             episode_moves += 1
             if rollout_env.last_goal_state is not None:
                 trajectory.append(rollout_env.last_goal_state)
-            session["trajectory_history"] = [
-                {"trajectory": trajectory, "value_table": value_table.copy()}
-            ]
             completion_reason = "reached goal"
             break
         trajectory.append(next_state)
@@ -304,58 +532,76 @@ def run_rollout(
             and episode_moves >= int(episode_step_limit)
             and not goal_reached
         ):
-            session["trajectory_history"] = [
-                {"trajectory": trajectory, "value_table": value_table.copy()}
-            ]
             completion_reason = "timed out"
             break
 
-    session["active_trajectory"] = []
-    combined_img, trajectory_img, learning_curve = _render_current_charts(
-        session,
-        DEFAULT_COLORMAP,
-        flag_state,
-    )
-    status = (
-        f"Hypothesis rollout {completion_reason} after {episode_moves} moves "
-        f"({rollout_steps} environment steps) | "
-        f"Reward: {total_reward:.2f}"
-    )
-    return (
+    with _chart_lock(chart_settings):
+        session["trajectory_history"] = [
+            {"trajectory": trajectory, "value_table": value_table.copy()}
+        ]
+        session["active_trajectory"] = []
+        combined_img, trajectory_img, learning_curve = _visible_charts(
+            session, flag_state, chart_settings,
+        )
+        movement = _movement_chart(agent, chart_settings)
+        status = (
+            f"Hypothesis rollout {completion_reason} after {episode_moves} moves "
+            f"({rollout_steps} environment steps) | "
+            f"Reward: {total_reward:.2f}"
+        )
+    yield (
         session,
         combined_img,
         trajectory_img,
         status,
         learning_curve,
-        render_observed_movement_heatmaps(agent),
+        movement,
+        gr.skip(),
     )
 
 def update_flag_state(
     gamma: float,
+    posterior_model: str,
     flag_state: int,
     neighbors_only: bool,
     include_wall_states: bool,
-    zero_reward_probability: float,
     reward_prior_std: float,
+    zero_reward_probability: float,
     episode_step_limit: int,
     session: dict | None,
+    transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+    alpha_shared: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+    alpha_specific: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+    proper_reward_prior: bool = False,
+    reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
+    big_maze: bool = False,
+    chart_settings: ChartSettings | None = None,
 ):
+    histogram = gr.skip()
     if (
         session is None
         or abs(session["gamma"] - float(gamma)) > 1e-9
+        or session.get("posterior_model", "tabular") != posterior_model
+        or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
+        != float(transition_concentration)
+        or session.get("alpha_shared", PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED)
+        != float(alpha_shared)
+        or session.get("alpha_specific", PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC)
+        != float(alpha_specific)
+        or session.get("proper_reward_prior", False) != bool(proper_reward_prior)
+        or session.get("reward_prior_kappa", DEFAULT_REWARD_PRIOR_KAPPA)
+        != float(reward_prior_kappa)
         or session.get("neighbors_only", True) != bool(neighbors_only)
         or session.get("include_wall_states", False) != bool(include_wall_states)
-        or abs(
-            session.get(
-                "zero_reward_probability",
-                DEFAULT_ZERO_REWARD_PROBABILITY,
-            )
-            - float(zero_reward_probability)
-        )
-        > 1e-12
+        or session.get("big_maze", False) != bool(big_maze)
         or abs(
             session.get("reward_prior_std", DEFAULT_REWARD_PRIOR_STD)
             - float(reward_prior_std)
+        )
+        > 1e-12
+        or abs(
+            session.get("zero_reward_probability", DEFAULT_ZERO_REWARD_PROBABILITY)
+            - float(zero_reward_probability)
         )
         > 1e-12
         or session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT)
@@ -365,42 +611,114 @@ def update_flag_state(
             gamma,
             neighbors_only=neighbors_only,
             include_wall_states=include_wall_states,
-            zero_reward_probability=zero_reward_probability,
             episode_step_limit=episode_step_limit,
             reward_prior_std=reward_prior_std,
+            zero_reward_probability=zero_reward_probability,
+            posterior_model=posterior_model,
+            transition_concentration=transition_concentration,
+            alpha_shared=alpha_shared,
+            alpha_specific=alpha_specific,
+            proper_reward_prior=proper_reward_prior,
+            reward_prior_kappa=reward_prior_kappa,
+            big_maze=big_maze,
         )
-    combined_img, trajectory_img, learning_curve = _render_current_charts(
-        session,
-        DEFAULT_COLORMAP,
-        flag_state,
-    )
-    return (
-        session,
-        combined_img,
-        trajectory_img,
-        f"Showing {_flag_state_description(flag_state)}.",
-        learning_curve,
-        render_observed_movement_heatmaps(session["agent"]),
-    )
+        histogram = session["reward_hypothesis_histogram"]
+    with _chart_lock(chart_settings):
+        combined_img, trajectory_img, learning_curve = _visible_charts(
+            session, flag_state, chart_settings,
+        )
+        return (
+            session,
+            combined_img,
+            trajectory_img,
+            f"Showing {_flag_state_description(flag_state)}.",
+            learning_curve,
+            _movement_chart(session["agent"], chart_settings),
+            histogram,
+        )
 
-def switch_to_v2(
+
+def select_reward_prior(
+    gamma: float,
+    posterior_model: str,
     flag_state: int,
     neighbors_only: bool,
     include_wall_states: bool,
     reward_prior_std: float,
+    zero_reward_probability: float,
     episode_step_limit: int,
     session: dict | None,
+    transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+    alpha_shared: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+    alpha_specific: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+    proper_reward_prior: bool = False,
+    reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
+    big_maze: bool = False,
+    chart_settings: ChartSettings | None = None,
 ):
-    gamma = 0.98
-    zero_reward_probability = 0.99
-    updated = update_flag_state(
-        gamma,
-        flag_state,
-        neighbors_only,
-        include_wall_states,
-        zero_reward_probability,
-        reward_prior_std,
-        episode_step_limit,
-        session,
+    if proper_reward_prior:
+        reward_prior_std = (
+            BIG_MAZE_DEFAULT_REWARD_PRIOR_STD if big_maze else PROPER_REWARD_PRIOR_STD
+        )
+        reward_prior_kappa = DEFAULT_REWARD_PRIOR_KAPPA
+    result = update_flag_state(
+        gamma, posterior_model, flag_state, neighbors_only, include_wall_states,
+        reward_prior_std, zero_reward_probability, episode_step_limit, session,
+        transition_concentration, alpha_shared, alpha_specific,
+        proper_reward_prior, reward_prior_kappa, big_maze, chart_settings,
     )
-    return gamma, zero_reward_probability, *updated
+    return (*result, reward_prior_std, reward_prior_kappa)
+
+
+def select_big_maze(
+    gamma: float,
+    posterior_model: str,
+    flag_state: int,
+    neighbors_only: bool,
+    include_wall_states: bool,
+    reward_prior_std: float,
+    zero_reward_probability: float,
+    episode_step_limit: int,
+    session: dict | None,
+    transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+    alpha_shared: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+    alpha_specific: float = PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+    proper_reward_prior: bool = False,
+    reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
+    big_maze: bool = False,
+    standard_gamma: float | None = None,
+    standard_reward_prior_std: float | None = None,
+    chart_settings: ChartSettings | None = None,
+):
+    if big_maze:
+        if session is None or not session.get("big_maze", False):
+            standard_gamma = gamma
+            gamma = BIG_MAZE_DEFAULT_GAMMA
+            standard_reward_prior_std = reward_prior_std
+            reward_prior_std = BIG_MAZE_DEFAULT_REWARD_PRIOR_STD
+        neighbors_only = True
+        if flag_state == MOST_VISITED_FLAG_STATES:
+            flag_state = 0
+    else:
+        if standard_gamma is not None:
+            gamma = standard_gamma
+            standard_gamma = None
+        if standard_reward_prior_std is not None:
+            reward_prior_std = standard_reward_prior_std
+            standard_reward_prior_std = None
+    result = update_flag_state(
+        gamma, posterior_model, flag_state, neighbors_only, include_wall_states,
+        reward_prior_std, zero_reward_probability, episode_step_limit, session,
+        transition_concentration, alpha_shared, alpha_specific,
+        proper_reward_prior, reward_prior_kappa, big_maze, chart_settings,
+    )
+    choices = FLAG_STATE_CHOICES[1:] if big_maze else FLAG_STATE_CHOICES
+    return (
+        *result,
+        gr.update(value=neighbors_only, interactive=not big_maze),
+        gr.update(choices=choices, value=flag_state),
+        gamma,
+        standard_gamma,
+        reward_prior_std,
+        standard_reward_prior_std,
+    )
