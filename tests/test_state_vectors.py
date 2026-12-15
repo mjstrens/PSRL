@@ -77,7 +77,7 @@ class ParameterVisibilityTests(unittest.TestCase):
         import app
 
         self.assertEqual(app.show_reward_distribution_checkbox.label, "Show reward distribution")
-        self.assertFalse(app.reward_distribution_out.visible)
+        self.assertTrue(app.reward_distribution_out.visible)
         update = next(
             event.fn for event in app.demo.fns.values()
             if event.inputs == [
@@ -102,9 +102,10 @@ class ParameterVisibilityTests(unittest.TestCase):
             [app.standard_gamma_state, app.standard_reward_prior_std_state, app.chart_settings_state],
         )
         self.assertEqual(
-            event.outputs[-4:],
+            event.outputs[-5:],
             [app.gamma_slider, app.standard_gamma_state,
-             app.reward_prior_std_input, app.standard_reward_prior_std_state],
+             app.reward_prior_std_input, app.standard_reward_prior_std_state,
+             app.stochastic_reward_checkbox],
         )
 
     def test_learning_curve_title_follows_maze_size(self):
@@ -169,19 +170,18 @@ class ParameterVisibilityTests(unittest.TestCase):
             app.pooled_local_concentration_input,
         ]
         self.assertTrue(all(not control.visible for control in pooled_controls))
-        self.assertFalse(app.reward_prior_kappa_input.visible)
+        self.assertTrue(app.reward_prior_kappa_input.visible)
         self.assertFalse(app.zero_reward_probability_input.visible)
 
         pooled_update = next(
             event.fn for event in app.demo.fns.values()
             if event.inputs == [app.posterior_model_dropdown]
-            and event.outputs == pooled_controls
+            and event.outputs == pooled_controls + [app.show_movement_heatmap_checkbox]
         )
         for model, visible in (("tabular", False), ("pooled", True)):
-            self.assertEqual(
-                [update["visible"] for update in pooled_update(model)],
-                [visible, visible],
-            )
+            *updates, heatmaps = pooled_update(model)
+            self.assertEqual([update["visible"] for update in updates], [visible, visible])
+            self.assertEqual(heatmaps, visible)
 
         kappa_update = next(
             event.fn for event in app.demo.fns.values()
@@ -336,8 +336,9 @@ class ChartUpdateTests(unittest.TestCase):
         self.assertEqual(app.chart_interval_input.value, 10)
         settings = copy.deepcopy(app.chart_settings_state.value)
         self.assertEqual(settings.interval, 10)
-        self.assertFalse(settings.reward)
-        self.assertTrue(settings.movement and settings.expected and settings.trajectory)
+        self.assertTrue(settings.reward)
+        self.assertFalse(settings.movement)
+        self.assertTrue(settings.expected and settings.trajectory)
         for callback, inputs in (
             (set_chart_interval, [app.chart_interval_input, app.chart_settings_state]),
             (set_expected_chart_visibility, [
@@ -444,7 +445,7 @@ class ChartUpdateTests(unittest.TestCase):
         interval_event = next(event for event in app.demo.fns.values() if event.fn == set_chart_interval)
         inputs = [
             0.99, "tabular", 0, True, False, 0.1, 0.0, 1, None,
-            1.0, 1.0, 1.0, False, 0.01, False, None,
+            1.0, 1.0, 1.0, False, 0.01, False, "psrl", 1.0, False, None,
         ]
 
         def finish_episode(current):
@@ -1050,8 +1051,20 @@ class StationaryOccupancyTests(unittest.TestCase):
 
 
 class VectorStateMazeTests(unittest.TestCase):
+    def test_stochastic_reward_defaults_and_distribution(self):
+        self.assertFalse(DeardenMazeEnv().stochastic_reward)
+        self.assertTrue(DeardenMazeEnv(big_maze=True).stochastic_reward)
+        self.assertEqual(DeardenMazeEnv(big_maze=True).max_reward, 9.0)
+        env = DeardenMazeEnv(stochastic_reward=True)
+        draws = {k: [env._goal_reward(k) for _ in range(4000)] for k in (1, 2, 3)}
+        self.assertEqual(set(draws[1]), {1.0})
+        self.assertEqual(set(draws[2]), {1.0, 3.0})
+        self.assertEqual(set(draws[3]), {1.0, 9.0})
+        for k in (1, 2, 3):
+            self.assertAlmostEqual(float(np.mean(draws[k])), k, delta=0.25)
+
     def test_big_maze_scales_geometry_and_collects_centered_flags(self):
-        env = DeardenMazeEnv(big_maze=True, slip_prob=0.0)
+        env = DeardenMazeEnv(big_maze=True, slip_prob=0.0, stochastic_reward=False)
         expected_walls = {
             (row * 3 + dr, col * 3 + dc)
             for row, col in DeardenMazeEnv.WALLS

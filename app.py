@@ -34,6 +34,7 @@ from callbacks import (
 from environment import DeardenMazeEnv
 from paper_evaluation import (
     BIG_MAZE_RUN_COUNT,
+    DEFAULT_PAPER_MODELS,
     PAPER_PHASE_STEPS,
     PAPER_RUN_COUNT,
     reset_paper_evaluation,
@@ -43,9 +44,12 @@ from paper_evaluation import (
 from pooled_mdp import PooledStrensBayesianDP
 from rendering import MOST_VISITED_FLAG_STATES, REWARD_RATE_STEPS
 from training import (
+    ALGORITHM_PSRL,
+    ALGORITHM_UCBVI,
     DEFAULT_EPISODE_STEP_LIMIT,
     HYPOTHESIS_RESAMPLE_INTERVAL,
 )
+from ucbvi import GREEDY_BONUS_SCALE
 
 def _learning_curve_title(big_maze: bool) -> str:
     scale = DeardenMazeEnv.BIG_MAZE_SCALE if big_maze else 1
@@ -63,9 +67,9 @@ def _update_paper_run_count(big_maze: bool, current: int, standard: int | None):
     return (PAPER_RUN_COUNT if standard is None else standard), None
 
 
-with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
+with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learning") as demo:
     gr.Markdown(
-        "## Strens Bayesian DP · Dearden Maze\n"
+        "## Explorations in Posterior Sampling for Reinforcement Learning\n"
         "Uses the 6×7 Dearden Maze environment from acguez/bamcp or an expanded 18×21 Big Maze, "
         "with three flags, "
         "0.1 perpendicular-action slip, exit-triggered flag collection, and reward equal to collected "
@@ -94,155 +98,194 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
         with gr.Tab("Interactive training"):
             with gr.Row():
                 with gr.Column(scale=1):
-                    gamma_slider = gr.Slider(
-                        0.8,
-                        0.999,
-                        value=0.99,
-                        step=0.005,
-                        label="Discount factor γ (replication setting)",
-                        info="Selecting Big Maze sets γ to 0.995; you can adjust it.",
-                    )
-                    posterior_model_dropdown = gr.Dropdown(
-                        choices=[
-                            ("Tabular Strens Bayesian DP", "tabular"),
-                            ("Pooled (action-shared + local exceptions)", "pooled"),
-                        ],
-                        value="tabular",
-                        label="Posterior model",
-                        info=(
-                            "Pooled mode shares ordinary movement effects across states "
-                            "for each action, with a positive prior for every shared effect. "
-                            "Exceptions are updated over four Gibbs cycles per hypothesis, "
-                            "starting from the previous assignments. Pairs where any shared "
-                            "effect is illegal are exceptions. Changing model or "
-                            "concentrations starts a fresh session."
-                        ),
-                    )
-                    flag_state_dropdown = gr.Dropdown(
-                        choices=FLAG_STATE_CHOICES,
-                        value=MOST_VISITED_FLAG_STATES,
-                        label="Flag-state value slice",
-                        info="Most visited is unavailable for Big Maze.",
-                    )
-                    big_maze_checkbox = gr.Checkbox(
-                        value=False,
-                        label="Big Maze (18×21)",
-                        info=(
-                            "Split each original cell into 3×3 cells. Requires "
-                            "immediate-neighbour successors; changing this starts a fresh session. "
-                            "Switching back restores the standard-maze discount factor "
-                            "and reward prior scale."
-                        ),
-                    )
-                    neighbors_only_checkbox = gr.Checkbox(
-                        value=True,
-                        label="Limit successors to immediate neighbours",
-                        info=(
-                            "Checked: self and immediate neighbours; unchecked: any state in "
-                            "the selected state space. Big Maze requires this option. "
-                            "The goal still resets to start."
-                        ),
-                    )
-                    include_wall_states_checkbox = gr.Checkbox(
-                        value=False,
-                        label="Include wall cells as model states",
-                        info=(
-                            "Wall cells can be hypothesized as successors, but the simulator "
-                            "still blocks movement into them."
-                        ),
-                    )
-                    tabular_concentration_input = gr.Number(
-                        value=DEFAULT_TRANSITION_CONCENTRATION,
-                        label="Tabular transition concentration α",
-                        info="Positive pseudo-count per active effect.",
-                    )
-                    pooled_shared_concentration_input = gr.Number(
-                        value=PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
-                        label="Pooled shared concentration α",
-                        info="Positive pseudo-count for each modal shared effect.",
-                        visible=False,
-                    )
-                    pooled_local_concentration_input = gr.Number(
-                        value=PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
-                        label="Pooled local concentration α",
-                        info="Positive pseudo-count per active exception effect.",
-                        visible=False,
-                    )
-                    reward_prior_std_input = gr.Number(
-                        value=DEFAULT_REWARD_PRIOR_STD,
-                        label="Reward prior scale σ₀",
-                        info=(
-                            "Positive scale for reward noise. In proper-prior mode, the "
-                            "conditional prior standard deviation of the mean is σ/√κ₀. "
-                            "Selecting Big Maze sets σ₀ to 0.005; you can adjust it."
-                        ),
-                    )
-                    proper_reward_prior_input = gr.Checkbox(
-                        value=False,
-                        label="Use proper reward prior",
-                        info=(
-                            "Use a coherent Normal-Gamma prior and posterior for each "
-                            "state-action reward. Enabling sets κ₀ to 0.01 and σ₀ "
-                            "to 0.01 (0.005 for Big Maze), and starts a fresh session."
-                        ),
-                    )
-                    reward_prior_kappa_input = gr.Number(
-                        value=DEFAULT_REWARD_PRIOR_KAPPA,
-                        label="Reward prior mean weight κ₀",
-                        info=(
-                            "Positive effective prior observation count in proper-prior "
-                            "mode. Smaller values make observations dominate more quickly."
-                        ),
-                        visible=False,
-                    )
-                    zero_reward_probability_input = gr.Slider(
-                        minimum=0.0,
-                        maximum=1.0,
-                        step=0.01,
-                        value=DEFAULT_ZERO_REWARD_PROBABILITY,
-                        label="Prior probability of zero reward",
-                        info="Disabled for now; fixed at zero.",
-                        interactive=False,
-                        visible=False,
-                    )
-                    show_reward_distribution_checkbox = gr.Checkbox(
-                        value=False,
-                        label="Show reward distribution",
-                        info=(
-                            "Shows all state-action rewards in the latest training sample "
-                            "(updated after each episode) or initial rollout hypothesis."
-                        ),
-                    )
-                    show_movement_heatmap_checkbox = gr.Checkbox(
-                        value=True,
-                        label="Show action transition heatmaps",
-                        info=(
-                            "Pooled mode also shows mean local transitions and counts for "
-                            "active exception state-actions in the latest hypothesis, plus "
-                            "maps of observed exceptions by location and action."
-                        ),
-                    )
-                    show_expected_return_checkbox = gr.Checkbox(
-                        value=True, label="Show expected return heatmap",
-                    )
-                    show_trajectory_checkbox = gr.Checkbox(
-                        value=True, label="Show recent trajectories heatmap",
-                    )
-                    chart_interval_input = gr.Number(
-                        value=10,
-                        minimum=1,
-                        precision=0,
-                        label="Update charts every N episodes",
-                        info="The performance chart and status update every episode.",
-                    )
-                    episode_timeout_slider = gr.Slider(
-                        0,
-                        200,
-                        value=DEFAULT_EPISODE_STEP_LIMIT,
-                        step=10,
-                        label="Optional episode timeout (moves)",
-                        info="0 disables the timeout and follows the paper.",
-                    )
+                    with gr.Accordion("Environment", open=True):
+                        big_maze_checkbox = gr.Checkbox(
+                            value=False,
+                            label="Big Maze (18×21)",
+                            info=(
+                                "Split each original cell into 3×3 cells. Requires "
+                                "immediate-neighbour successors; changing this starts a fresh session. "
+                                "Switching back restores the standard-maze discount factor "
+                                "and reward prior scale."
+                            ),
+                        )
+                        stochastic_reward_checkbox = gr.Checkbox(
+                            value=True,
+                            label="Stochastic reward",
+                            info=(
+                                "At the goal: 1 flag pays 1; 2 flags pay 1 or 3 (50/50); "
+                                "3 flags pay 1 (75%) or 9 (25%). Means are unchanged (1, 2, 3). "
+                                "Changing this starts a fresh session."
+                            ),
+                        )
+                        neighbors_only_checkbox = gr.Checkbox(
+                            value=True,
+                            label="Limit successors to immediate neighbours",
+                            info=(
+                                "Checked: self and immediate neighbours; unchecked: any state in "
+                                "the selected state space. Big Maze requires this option. "
+                                "The goal still resets to start."
+                            ),
+                        )
+                        include_wall_states_checkbox = gr.Checkbox(
+                            value=False,
+                            label="Include wall cells as model states",
+                            info=(
+                                "Wall cells can be hypothesized as successors, but the simulator "
+                                "still blocks movement into them."
+                            ),
+                        )
+                        gamma_slider = gr.Slider(
+                            0.8,
+                            0.999,
+                            value=0.99,
+                            step=0.005,
+                            label="Discount factor γ (replication setting)",
+                            info="Selecting Big Maze sets γ to 0.995; you can adjust it.",
+                        )
+                        episode_timeout_slider = gr.Slider(
+                            0,
+                            200,
+                            value=DEFAULT_EPISODE_STEP_LIMIT,
+                            step=10,
+                            label="Optional episode timeout (moves)",
+                            info="0 disables the timeout and follows the paper.",
+                        )
+                    with gr.Accordion("RL Algorithm", open=True):
+                        algorithm_dropdown = gr.Dropdown(
+                            choices=[
+                                ("PSRL (Strens 2000)", ALGORITHM_PSRL),
+                                ("UCBVI-BF (Azar, Osband & Munos 2017)", ALGORITHM_UCBVI),
+                            ],
+                            value=ALGORITHM_PSRL,
+                            label="Algorithm family",
+                            info=(
+                                "PSRL samples a hypothesis from a Bayesian posterior. UCBVI-BF is "
+                                "frequentist: it plans on the empirical model with a Bernstein-Freedman "
+                                "exploration bonus (stationary, discounted, continuing; same successor "
+                                "support as PSRL) and replans at the same interval. Changing it starts "
+                                "a fresh session. Charts show the bonus-free plan on the empirical model."
+                            ),
+                        )
+                        ucbvi_bonus_scale_input = gr.Checkbox(
+                            value=False,
+                            label=f"UCBVI-BF (greedy limit, bonus scale = {GREEDY_BONUS_SCALE:g})",
+                            info=(
+                                "Off: the full theoretical Bernstein-Freedman bonus (scale 1), capped at "
+                                "r_max/(1-γ). On: scale the bonus by 1e-6, so optimism only breaks ties "
+                                "and the agent is essentially greedy on the empirical model. Tuned on "
+                                "the standard maze; it forfeits the regret guarantee."
+                            ),
+                            visible=False,
+                        )
+                        posterior_model_dropdown = gr.Dropdown(
+                            choices=[
+                                ("Tabular Strens Bayesian DP", "tabular"),
+                                ("Pooled (action-shared + local exceptions)", "pooled"),
+                            ],
+                            value="tabular",
+                            label="Posterior model",
+                            info=(
+                                "Pooled mode shares ordinary movement effects across states "
+                                "for each action, with a positive prior for every shared effect. "
+                                "Exceptions are updated over four Gibbs cycles per hypothesis, "
+                                "starting from the previous assignments. Pairs where any shared "
+                                "effect is illegal are exceptions. Changing model or "
+                                "concentrations starts a fresh session."
+                            ),
+                        )
+                        tabular_concentration_input = gr.Number(
+                            value=DEFAULT_TRANSITION_CONCENTRATION,
+                            label="Tabular transition concentration α",
+                            info="Positive pseudo-count per active effect.",
+                        )
+                        pooled_shared_concentration_input = gr.Number(
+                            value=PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+                            label="Pooled shared concentration α",
+                            info="Positive pseudo-count for each modal shared effect.",
+                            visible=False,
+                        )
+                        pooled_local_concentration_input = gr.Number(
+                            value=PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+                            label="Pooled local concentration α",
+                            info="Positive pseudo-count per active exception effect.",
+                            visible=False,
+                        )
+                        reward_prior_std_input = gr.Number(
+                            value=DEFAULT_REWARD_PRIOR_STD,
+                            label="Reward prior scale σ₀",
+                            info=(
+                                "Positive scale for reward noise. In proper-prior mode, the "
+                                "conditional prior standard deviation of the mean is σ/√κ₀. "
+                                "Selecting Big Maze sets σ₀ to 0.005; you can adjust it."
+                            ),
+                        )
+                        proper_reward_prior_input = gr.Checkbox(
+                            value=True,
+                            label="Use proper reward prior",
+                            info=(
+                                "Use a coherent Normal-Gamma prior and posterior for each "
+                                "state-action reward. Enabling sets κ₀ to 0.01 and σ₀ "
+                                "to 0.01 (0.005 for Big Maze), and starts a fresh session."
+                            ),
+                        )
+                        reward_prior_kappa_input = gr.Number(
+                            value=DEFAULT_REWARD_PRIOR_KAPPA,
+                            label="Reward prior mean weight κ₀",
+                            info=(
+                                "Positive effective prior observation count in proper-prior "
+                                "mode. Smaller values make observations dominate more quickly."
+                            ),
+                            visible=True,
+                        )
+                        zero_reward_probability_input = gr.Slider(
+                            minimum=0.0,
+                            maximum=1.0,
+                            step=0.01,
+                            value=DEFAULT_ZERO_REWARD_PROBABILITY,
+                            label="Prior probability of zero reward",
+                            info="Disabled for now; fixed at zero.",
+                            interactive=False,
+                            visible=False,
+                        )
+                    with gr.Accordion("Diagnostics", open=True):
+                        flag_state_dropdown = gr.Dropdown(
+                            choices=FLAG_STATE_CHOICES,
+                            value=MOST_VISITED_FLAG_STATES,
+                            label="Flag-state value slice",
+                            info="Most visited is unavailable for Big Maze.",
+                        )
+                        show_reward_distribution_checkbox = gr.Checkbox(
+                            value=True,
+                            label="Show reward distribution",
+                            info=(
+                                "Shows all state-action rewards in the latest training sample "
+                                "(updated after each episode) or initial rollout hypothesis."
+                            ),
+                        )
+                        show_movement_heatmap_checkbox = gr.Checkbox(
+                            value=False,
+                            label="Show action transition heatmaps",
+                            info=(
+                                "Off by default; switched on automatically for the pooled model. "
+                                "Pooled mode also shows mean local transitions and counts for "
+                                "active exception state-actions in the latest hypothesis, plus "
+                                "maps of observed exceptions by location and action."
+                            ),
+                        )
+                        show_expected_return_checkbox = gr.Checkbox(
+                            value=True, label="Show expected return heatmap",
+                        )
+                        show_trajectory_checkbox = gr.Checkbox(
+                            value=True, label="Show recent trajectories heatmap",
+                        )
+                        chart_interval_input = gr.Number(
+                            value=10,
+                            minimum=1,
+                            precision=0,
+                            label="Update charts every N episodes",
+                            info="The performance chart and status update every episode.",
+                        )
 
                     with gr.Row():
                         rewind_btn = gr.Button("⏮ Reset")
@@ -272,13 +315,13 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
                         alt_text="Histogram of sampled rewards across all state-action pairs.",
                         type="numpy",
                         interactive=False,
-                        visible=False,
+                        visible=True,
                     )
                     movement_heatmap_out = gr.Image(
                         label="Action transition heatmaps",
                         interactive=False,
                         type="numpy",
-                        visible=True,
+                        visible=False,
                     )
                     learning_curve_title = gr.Markdown(f"### {_learning_curve_title(False)}")
                     learning_curve_out = gr.Image(
@@ -287,11 +330,12 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
                         type="numpy",
                     )
 
-        with gr.Tab("Paper evaluation"):
+        with gr.Tab("Evaluation"):
             gr.Markdown(
-                "## Strens paper-phase evaluation\n"
-                "By default, run 16 independent paired standard-maze trials (4 for Big Maze) for both tabular and "
-                f"pooled models, each with eight {PAPER_PHASE_STEPS:,}-step phases "
+                "## Multiple Comparison Runs\n"
+                "By default, run 16 independent paired standard-maze trials (4 for Big Maze) for the selected models "
+                "(tabular PSRL, pooled PSRL, and/or UCBVI-BF), each with "
+                f"eight {PAPER_PHASE_STEPS:,}-step phases "
                 f"({PAPER_PHASE_STEPS * DeardenMazeEnv.BIG_MAZE_SCALE:,} steps for Big Maze). "
                 "Progress is saved every 5,000 steps so evaluation can be paused "
                 "and resumed. The results table updates at the end of every phase; paper "
@@ -308,9 +352,20 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
                         label="Independent runs",
                         info="The paper used 16 standard-maze runs; Big Maze defaults to 4.",
                     )
+                    paper_models_group = gr.CheckboxGroup(
+                        choices=[
+                            ("Tabular PSRL", "tabular"),
+                            ("Pooled PSRL", "pooled"),
+                            ("UCBVI-BF (theory, bonus scale 1)", "ucbvi_theory"),
+                            (f"UCBVI-BF (greedy limit, bonus scale = {GREEDY_BONUS_SCALE:g})", "ucbvi_greedy"),
+                        ],
+                        value=list(DEFAULT_PAPER_MODELS),
+                        label="Models to evaluate",
+                        info="Select at least one.",
+                    )
                     with gr.Row():
                         paper_evaluation_btn = gr.Button(
-                            "Run paper phases",
+                            "Go",
                             variant="primary",
                         )
                         pause_paper_evaluation_btn = gr.Button(
@@ -345,8 +400,11 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
         pooled_shared_concentration_input,
         pooled_local_concentration_input,
     ]
-    additional_model_params = [
+    paper_model_params = [
         proper_reward_prior_input, reward_prior_kappa_input, big_maze_checkbox,
+    ]
+    additional_model_params = paper_model_params + [
+        algorithm_dropdown, ucbvi_bonus_scale_input, stochastic_reward_checkbox,
     ]
 
     demo.load(
@@ -386,37 +444,74 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
         inputs=base_params + [session_state] + concentration_params + additional_model_params + [chart_settings_state],
         outputs=view_outputs,
     )
+    algorithm_dropdown.change(
+        fn=update_flag_state,
+        inputs=base_params + [session_state] + concentration_params + additional_model_params + [chart_settings_state],
+        outputs=view_outputs,
+    )
+    ucbvi_bonus_scale_input.change(
+        fn=update_flag_state,
+        inputs=base_params + [session_state] + concentration_params + additional_model_params + [chart_settings_state],
+        outputs=view_outputs,
+    )
+    stochastic_reward_checkbox.input(
+        fn=update_flag_state,
+        inputs=base_params + [session_state] + concentration_params + additional_model_params + [chart_settings_state],
+        outputs=view_outputs,
+    )
+    algorithm_dropdown.change(
+        fn=lambda algorithm, model, proper: (
+            gr.update(visible=algorithm == ALGORITHM_UCBVI),
+            *(gr.update(visible=algorithm == ALGORITHM_PSRL) for _ in range(4)),
+            gr.update(visible=algorithm == ALGORITHM_PSRL and model == "pooled"),
+            gr.update(visible=algorithm == ALGORITHM_PSRL and model == "pooled"),
+            gr.update(visible=algorithm == ALGORITHM_PSRL and bool(proper)),
+            algorithm == ALGORITHM_PSRL and model == "pooled",
+        ),
+        inputs=[algorithm_dropdown, posterior_model_dropdown, proper_reward_prior_input],
+        outputs=[
+            ucbvi_bonus_scale_input,
+            posterior_model_dropdown,
+            tabular_concentration_input,
+            reward_prior_std_input,
+            proper_reward_prior_input,
+            pooled_shared_concentration_input,
+            pooled_local_concentration_input,
+            reward_prior_kappa_input,
+            show_movement_heatmap_checkbox,
+        ],
+    )
     posterior_model_dropdown.change(
         fn=lambda model: (
             gr.update(visible=model == "pooled"),
             gr.update(visible=model == "pooled"),
+            model == "pooled",
         ),
         inputs=[posterior_model_dropdown],
-        outputs=[pooled_shared_concentration_input, pooled_local_concentration_input],
+        outputs=[
+            pooled_shared_concentration_input,
+            pooled_local_concentration_input,
+            show_movement_heatmap_checkbox,
+        ],
     )
     neighbors_only_checkbox.input(
         fn=update_flag_state,
         inputs=base_params + [session_state] + concentration_params + additional_model_params + [chart_settings_state],
         outputs=view_outputs,
     )
-    big_maze_checkbox.input(
+    big_maze_select_event = big_maze_checkbox.input(
         fn=select_big_maze,
         inputs=base_params + [session_state] + concentration_params + additional_model_params
         + [standard_gamma_state, standard_reward_prior_std_state, chart_settings_state],
         outputs=view_outputs + [
             neighbors_only_checkbox, flag_state_dropdown, gamma_slider, standard_gamma_state,
-            reward_prior_std_input, standard_reward_prior_std_state,
+            reward_prior_std_input, standard_reward_prior_std_state, stochastic_reward_checkbox,
         ],
     )
     big_maze_checkbox.change(
         fn=_update_learning_curve_title,
         inputs=[big_maze_checkbox],
         outputs=[learning_curve_title, learning_curve_out],
-    )
-    big_maze_checkbox.input(
-        fn=_update_paper_run_count,
-        inputs=[big_maze_checkbox, paper_run_count_slider, standard_paper_run_count_state],
-        outputs=[paper_run_count_slider, standard_paper_run_count_state],
     )
     include_wall_states_checkbox.change(
         fn=update_flag_state,
@@ -488,14 +583,15 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
         episode_timeout_slider,
         paper_run_count_slider,
     ]
+    paper_model_inputs = paper_model_params + [stochastic_reward_checkbox, paper_models_group]
     demo.load(
         fn=reset_paper_evaluation,
-        inputs=paper_eval_params + concentration_params + additional_model_params,
+        inputs=paper_eval_params + concentration_params + paper_model_inputs,
         outputs=[paper_evaluation_state, paper_results_out],
     )
     paper_evaluation_event = paper_evaluation_btn.click(
         fn=run_paper_evaluation,
-        inputs=paper_eval_params + [paper_evaluation_state] + concentration_params + additional_model_params,
+        inputs=paper_eval_params + [paper_evaluation_state] + concentration_params + paper_model_inputs,
         outputs=[paper_evaluation_state, paper_results_out],
         concurrency_limit=1,
     )
@@ -507,7 +603,17 @@ with gr.Blocks(title="Strens Bayesian DP · Dearden Maze") as demo:
     )
     reset_paper_evaluation_btn.click(
         fn=reset_paper_evaluation,
-        inputs=paper_eval_params + concentration_params + additional_model_params,
+        inputs=paper_eval_params + concentration_params + paper_model_inputs,
+        outputs=[paper_evaluation_state, paper_results_out],
+    )
+    big_maze_select_event.then(
+        fn=_update_paper_run_count,
+        inputs=[big_maze_checkbox, paper_run_count_slider, standard_paper_run_count_state],
+        outputs=[paper_run_count_slider, standard_paper_run_count_state],
+        cancels=[paper_evaluation_event],
+    ).then(
+        fn=reset_paper_evaluation,
+        inputs=paper_eval_params + concentration_params + paper_model_inputs,
         outputs=[paper_evaluation_state, paper_results_out],
     )
 

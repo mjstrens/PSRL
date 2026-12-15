@@ -12,7 +12,7 @@ from pooled_mdp import PooledStrensBayesianDP
 MAX_DISPLAYED_TRAJECTORIES = 20
 MOST_VISITED_FLAG_STATES = -1
 DEFAULT_COLORMAP = "viridis"
-LEARNING_CURVE_WINDOW = 10
+LEARNING_CURVE_WINDOW = 50
 REWARD_RATE_STEPS = 30
 
 try:
@@ -511,7 +511,9 @@ def _sampled_reward_bins(sampled_rewards: np.ndarray) -> tuple[np.ndarray, np.nd
     return np.unique(bin_indices, return_counts=True)
 
 
-def render_sampled_reward_histogram(sampled_rewards: np.ndarray) -> np.ndarray:
+def render_sampled_reward_histogram(
+    sampled_rewards: np.ndarray, reward_max: float = 3.0,
+) -> np.ndarray:
     if sampled_rewards.ndim != 2 or sampled_rewards.size == 0:
         raise ValueError("Sampled rewards must be a non-empty state-action matrix.")
     if not np.all(np.isfinite(sampled_rewards)):
@@ -519,7 +521,7 @@ def render_sampled_reward_histogram(sampled_rewards: np.ndarray) -> np.ndarray:
 
     bin_indices, counts = _sampled_reward_bins(sampled_rewards)
     axis_min = min(0.0, float(bin_indices[0]) / 20)
-    axis_max = max(3.0, (float(bin_indices[-1]) + 1) / 20)
+    axis_max = max(float(reward_max), (float(bin_indices[-1]) + 1) / 20)
     if not math.isfinite(axis_max - axis_min):
         raise ValueError("Sampled reward range is too large to display.")
     width, height = 720, 340
@@ -535,18 +537,18 @@ def render_sampled_reward_histogram(sampled_rewards: np.ndarray) -> np.ndarray:
     )
 
     left, top, right, bottom = 76, 46, width - 24, height - 52
-    compressed = axis_max - axis_min > 8
+    compressed = axis_max - axis_min > 8 + (reward_max - 3.0)
     core_left = left + (0.15 * (right - left) if compressed and axis_min < 0 else 0)
-    core_right = right - (0.15 * (right - left) if compressed and axis_max > 3 else 0)
+    core_right = right - (0.15 * (right - left) if compressed and axis_max > reward_max else 0)
 
     def reward_x(value: float) -> float:
         if not compressed:
             return left + (value - axis_min) / (axis_max - axis_min) * (right - left)
         if value < 0:
             return left + (value - axis_min) / -axis_min * (core_left - left)
-        if value > 3:
-            return core_right + (value - 3) / (axis_max - 3) * (right - core_right)
-        return core_left + value / 3 * (core_right - core_left)
+        if value > reward_max:
+            return core_right + (value - reward_max) / (axis_max - reward_max) * (right - core_right)
+        return core_left + value / reward_max * (core_right - core_left)
 
     actual_maximum_count = int(np.max(counts))
     maximum_count = min(actual_maximum_count, 100)
@@ -567,10 +569,10 @@ def render_sampled_reward_histogram(sampled_rewards: np.ndarray) -> np.ndarray:
         draw.rectangle((x0, y, x1, bottom - 1), fill=(59, 130, 246))
 
     draw.line([(left, top), (left, bottom), (right, bottom)], fill=(100, 116, 139), width=2)
-    ticks = [(float(value), str(value)) for value in range(4)]
+    ticks = [(float(value), str(value)) for value in range(int(reward_max) + 1)]
     if axis_min < 0 and reward_x(0) - left >= 40:
         ticks.insert(0, (axis_min, f"{axis_min:.3g}"))
-    if axis_max > 3 and right - reward_x(3) >= 40:
+    if axis_max > reward_max and right - reward_x(reward_max) >= 40:
         ticks.append((axis_max, f"{axis_max:.3g}"))
     for value, label in ticks:
         x = reward_x(value)
@@ -591,6 +593,7 @@ def _render_learning_curve(
     episode_returns: list[float],
     episode_lengths: list[int],
     reward_rate_steps: int = REWARD_RATE_STEPS,
+    expected_returns: list[float] | None = None,
 ) -> np.ndarray:
     width, height = 720, 300
     img = Image.new("RGB", (width, height), color=(248, 250, 252))
@@ -599,7 +602,12 @@ def _render_learning_curve(
 
     values = [float(value) for value in episode_returns]
     durations = [int(value) for value in episode_lengths]
-    reward_per_steps = _rolling_reward_per_steps(values, durations, reward_rate_steps)
+    rate_values = (
+        [float(value) for value in expected_returns]
+        if expected_returns is not None and len(expected_returns) == len(values)
+        else values
+    )
+    reward_per_steps = _rolling_reward_per_steps(rate_values, durations, reward_rate_steps)
     if not values:
         message = f"Complete an episode to display returns and reward per {reward_rate_steps} steps."
         message_box = draw.textbbox((0, 0), message, font=font)
@@ -681,7 +689,7 @@ def _render_learning_curve(
         fill=(239, 68, 68),
         width=3,
     )
-    draw.text((left + 301, legend_y), "Avg(10)", fill=(71, 85, 105), font=font)
+    draw.text((left + 301, legend_y), f"Avg({LEARNING_CURVE_WINDOW})", fill=(71, 85, 105), font=font)
     draw.line(
         [(left + 380, legend_y + 7), (left + 400, legend_y + 7)],
         fill=(16, 185, 129),
@@ -1049,6 +1057,7 @@ def _render_current_charts(
         session["episode_returns"],
         session["episode_lengths"],
         REWARD_RATE_STEPS * env.scale,
+        session.get("episode_expected_returns"),
     )
     if not show_expected and not show_trajectory:
         return None, None, learning_curve

@@ -25,6 +25,8 @@ from rendering import (
     render_sampled_reward_histogram,
 )
 from training import (
+    ALGORITHM_PSRL,
+    ALGORITHM_UCBVI,
     DEFAULT_EPISODE_STEP_LIMIT,
     HYPOTHESIS_RESAMPLE_INTERVAL,
     _average_episode_duration_statistics,
@@ -32,11 +34,39 @@ from training import (
     _greedy_wall_attempt_statistics,
     _noisy_greedy_action,
     init_session,
+    plan_hypothesis,
 )
+from ucbvi import DEFAULT_BONUS_SCALE, resolve_bonus_scale
 
 PROPER_REWARD_PRIOR_STD = 0.01
 BIG_MAZE_DEFAULT_GAMMA = 0.995
 BIG_MAZE_DEFAULT_REWARD_PRIOR_STD = 0.005
+ALGORITHM_LABELS = {
+    ALGORITHM_PSRL: "PSRL (Strens 2000)",
+    ALGORITHM_UCBVI: "UCBVI-BF (Azar, Osband & Munos 2017)",
+}
+
+
+def _algorithm_settings_changed(
+    session: dict, algorithm: str, ucbvi_bonus_scale: float,
+    stochastic_reward: bool | None = None,
+) -> bool:
+    if session.get("algorithm", ALGORITHM_PSRL) != algorithm:
+        return True
+    if (
+        stochastic_reward is not None
+        and session.get("stochastic_reward", False) != bool(stochastic_reward)
+    ):
+        return True
+    return (
+        algorithm == ALGORITHM_UCBVI
+        and abs(
+            session.get("ucbvi_bonus_scale", DEFAULT_BONUS_SCALE)
+            - resolve_bonus_scale(ucbvi_bonus_scale)
+        )
+        > 1e-12
+    )
+
 FLAG_STATE_CHOICES = [
     ("Most visited (posterior-mean occupancy)", MOST_VISITED_FLAG_STATES),
     ("No flags (000)", 0),
@@ -52,7 +82,7 @@ FLAG_STATE_CHOICES = [
 
 class ChartSettings:
     def __init__(
-        self, reward: bool = False, movement: bool = True, interval: int = 10,
+        self, reward: bool = True, movement: bool = False, interval: int = 10,
         expected: bool = True, trajectory: bool = True,
     ):
         self.reward = reward
@@ -82,7 +112,10 @@ def _reward_chart(session: dict, settings: ChartSettings | None):
     if settings is not None and not settings.reward:
         return gr.skip()
     rewards = session["reward_hypothesis_rewards"]
-    histogram = render_sampled_reward_histogram(rewards) if rewards is not None else None
+    histogram = (
+        render_sampled_reward_histogram(rewards, reward_max=session["env"].max_reward)
+        if rewards is not None else None
+    )
     session["reward_hypothesis_histogram"] = histogram
     return histogram
 
@@ -224,6 +257,9 @@ def reset_agent(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    algorithm: str = ALGORITHM_PSRL,
+    ucbvi_bonus_scale: float = DEFAULT_BONUS_SCALE,
+    stochastic_reward: bool | None = None,
     chart_settings: ChartSettings | None = None,
 ):
     new_session = init_session(
@@ -240,6 +276,9 @@ def reset_agent(
         proper_reward_prior=proper_reward_prior,
         reward_prior_kappa=reward_prior_kappa,
         big_maze=big_maze,
+        algorithm=algorithm,
+        ucbvi_bonus_scale=ucbvi_bonus_scale,
+        stochastic_reward=stochastic_reward,
     )
     with _chart_lock(chart_settings):
         combined_img, trajectory_img, learning_curve = _visible_charts(
@@ -247,7 +286,8 @@ def reset_agent(
         )
         movement = _movement_chart(new_session["agent"], chart_settings)
     status = (
-        f"Reset to the Dearden Maze environment using the {posterior_model} posterior: "
+        f"Reset to the Dearden Maze environment using {ALGORITHM_LABELS[algorithm]}"
+        f"{f' with the {posterior_model} posterior' if algorithm == ALGORITHM_PSRL else ''}: "
         f"{new_session['env'].rows}×{new_session['env'].cols}, "
         f"{new_session['env'].rows * new_session['env'].cols - len(new_session['env'].walls)} walkable locations, "
         f"3 flags, 0.1 slip; "
@@ -285,10 +325,14 @@ def run_training(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    algorithm: str = ALGORITHM_PSRL,
+    ucbvi_bonus_scale: float = DEFAULT_BONUS_SCALE,
+    stochastic_reward: bool | None = None,
     chart_settings: ChartSettings | None = None,
 ):
     if (
         session is None
+        or _algorithm_settings_changed(session, algorithm, ucbvi_bonus_scale, stochastic_reward)
         or abs(session["gamma"] - float(gamma)) > 1e-9
         or session.get("posterior_model", "tabular") != posterior_model
         or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
@@ -330,6 +374,9 @@ def run_training(
             proper_reward_prior=proper_reward_prior,
             reward_prior_kappa=reward_prior_kappa,
             big_maze=big_maze,
+            algorithm=algorithm,
+            ucbvi_bonus_scale=ucbvi_bonus_scale,
+            stochastic_reward=stochastic_reward,
         )
         yield (session, gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), None)
 
@@ -353,6 +400,7 @@ def run_training(
                         session["episode_returns"],
                         session["episode_lengths"],
                         REWARD_RATE_STEPS * session["env"].scale,
+                        session.get("episode_expected_returns"),
                     )
                     movement, histogram = gr.skip(), gr.skip()
                 status = (
@@ -424,10 +472,14 @@ def run_rollout(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    algorithm: str = ALGORITHM_PSRL,
+    ucbvi_bonus_scale: float = DEFAULT_BONUS_SCALE,
+    stochastic_reward: bool | None = None,
     chart_settings: ChartSettings | None = None,
 ):
     if (
         session is None
+        or _algorithm_settings_changed(session, algorithm, ucbvi_bonus_scale, stochastic_reward)
         or abs(session["gamma"] - float(gamma)) > 1e-9
         or session.get("posterior_model", "tabular") != posterior_model
         or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
@@ -469,6 +521,9 @@ def run_rollout(
             proper_reward_prior=proper_reward_prior,
             reward_prior_kappa=reward_prior_kappa,
             big_maze=big_maze,
+            algorithm=algorithm,
+            ucbvi_bonus_scale=ucbvi_bonus_scale,
+            stochastic_reward=stochastic_reward,
         )
 
     agent = session["agent"]
@@ -479,6 +534,7 @@ def run_rollout(
         neighbors_only=neighbors_only,
         include_wall_states=include_wall_states,
         big_maze=big_maze,
+        stochastic_reward=session.get("stochastic_reward", False),
     )
     trajectory = [rollout_env.pos]
     total_reward = 0.0
@@ -495,8 +551,7 @@ def run_rollout(
         if q_table is None or steps_since_hypothesis >= resample_interval:
             initial_sample = q_table is None
             with _chart_lock(chart_settings):
-                p_model, r_model = agent.sample_mdp(rng)
-                value_table, q_table = agent.solve_dp(p_model, r_model)
+                p_model, r_model, value_table, q_table = plan_hypothesis(agent, rng)
                 steps_since_hypothesis = 0
                 if initial_sample:
                     session["reward_hypothesis_rewards"] = r_model
@@ -575,11 +630,15 @@ def update_flag_state(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    algorithm: str = ALGORITHM_PSRL,
+    ucbvi_bonus_scale: float = DEFAULT_BONUS_SCALE,
+    stochastic_reward: bool | None = None,
     chart_settings: ChartSettings | None = None,
 ):
     histogram = gr.skip()
     if (
         session is None
+        or _algorithm_settings_changed(session, algorithm, ucbvi_bonus_scale, stochastic_reward)
         or abs(session["gamma"] - float(gamma)) > 1e-9
         or session.get("posterior_model", "tabular") != posterior_model
         or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
@@ -621,6 +680,9 @@ def update_flag_state(
             proper_reward_prior=proper_reward_prior,
             reward_prior_kappa=reward_prior_kappa,
             big_maze=big_maze,
+            algorithm=algorithm,
+            ucbvi_bonus_scale=ucbvi_bonus_scale,
+            stochastic_reward=stochastic_reward,
         )
         histogram = session["reward_hypothesis_histogram"]
     with _chart_lock(chart_settings):
@@ -654,6 +716,9 @@ def select_reward_prior(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    algorithm: str = ALGORITHM_PSRL,
+    ucbvi_bonus_scale: float = DEFAULT_BONUS_SCALE,
+    stochastic_reward: bool | None = None,
     chart_settings: ChartSettings | None = None,
 ):
     if proper_reward_prior:
@@ -665,7 +730,8 @@ def select_reward_prior(
         gamma, posterior_model, flag_state, neighbors_only, include_wall_states,
         reward_prior_std, zero_reward_probability, episode_step_limit, session,
         transition_concentration, alpha_shared, alpha_specific,
-        proper_reward_prior, reward_prior_kappa, big_maze, chart_settings,
+        proper_reward_prior, reward_prior_kappa, big_maze,
+        algorithm, ucbvi_bonus_scale, stochastic_reward, chart_settings,
     )
     return (*result, reward_prior_std, reward_prior_kappa)
 
@@ -686,6 +752,9 @@ def select_big_maze(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    algorithm: str = ALGORITHM_PSRL,
+    ucbvi_bonus_scale: float = DEFAULT_BONUS_SCALE,
+    stochastic_reward: bool | None = None,
     standard_gamma: float | None = None,
     standard_reward_prior_std: float | None = None,
     chart_settings: ChartSettings | None = None,
@@ -710,7 +779,8 @@ def select_big_maze(
         gamma, posterior_model, flag_state, neighbors_only, include_wall_states,
         reward_prior_std, zero_reward_probability, episode_step_limit, session,
         transition_concentration, alpha_shared, alpha_specific,
-        proper_reward_prior, reward_prior_kappa, big_maze, chart_settings,
+        proper_reward_prior, reward_prior_kappa, big_maze,
+        algorithm, ucbvi_bonus_scale, stochastic_reward, chart_settings,
     )
     choices = FLAG_STATE_CHOICES[1:] if big_maze else FLAG_STATE_CHOICES
     return (
@@ -721,4 +791,5 @@ def select_big_maze(
         standard_gamma,
         reward_prior_std,
         standard_reward_prior_std,
+        stochastic_reward,
     )

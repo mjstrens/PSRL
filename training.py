@@ -13,10 +13,30 @@ from bayesian_dp import (
 from environment import DeardenMazeEnv
 from pooled_mdp import PooledStrensBayesianDP
 from rendering import MAX_DISPLAYED_TRAJECTORIES
+from ucbvi import DEFAULT_BONUS_SCALE, UCBVIAgent, resolve_bonus_scale
 
 HYPOTHESIS_RESAMPLE_INTERVAL = 24
 DEFAULT_EPISODE_STEP_LIMIT = 0
 Q_VALUE_NOISE_STD = 1e-6
+ALGORITHM_PSRL = "psrl"
+ALGORITHM_UCBVI = "ucbvi"
+
+
+def plan_hypothesis(
+    agent,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (p_model, r_model, value_table, q_table) for the acting policy.
+
+    PSRL samples an MDP from its posterior and solves it; UCBVI plans on its
+    empirical model with exploration bonuses.
+    """
+    p_model, r_model = agent.sample_mdp(rng)
+    if isinstance(agent, UCBVIAgent):
+        value_table, q_table = agent.optimistic_values()
+    else:
+        value_table, q_table = agent.solve_dp(p_model, r_model)
+    return p_model, r_model, value_table, q_table
 
 
 def _noisy_greedy_action(
@@ -46,7 +66,12 @@ def init_session(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    algorithm: str = ALGORITHM_PSRL,
+    ucbvi_bonus_scale: float = DEFAULT_BONUS_SCALE,
+    stochastic_reward: bool | None = None,
 ):
+    if algorithm not in (ALGORITHM_PSRL, ALGORITHM_UCBVI):
+        raise ValueError(f"Unknown algorithm: {algorithm}")
     for name, value in (
         ("transition_concentration", transition_concentration),
         ("alpha_shared", alpha_shared),
@@ -60,6 +85,7 @@ def init_session(
         neighbors_only=neighbors_only,
         include_wall_states=include_wall_states,
         big_maze=big_maze,
+        stochastic_reward=stochastic_reward,
     )
     agent_options = {
         "env": env,
@@ -69,7 +95,14 @@ def init_session(
         "proper_reward_prior": proper_reward_prior,
         "reward_prior_kappa": reward_prior_kappa,
     }
-    if posterior_model == "tabular":
+    if algorithm == ALGORITHM_UCBVI:
+        agent = UCBVIAgent(
+            env,
+            gamma=float(gamma),
+            bonus_scale_factor=resolve_bonus_scale(ucbvi_bonus_scale),
+            seed=seed + 3,
+        )
+    elif posterior_model == "tabular":
         agent = StrensBayesianDP(
             **agent_options,
             transition_concentration=transition_concentration,
@@ -93,7 +126,10 @@ def init_session(
         "neighbors_only": bool(neighbors_only),
         "include_wall_states": bool(include_wall_states),
         "big_maze": bool(big_maze),
+        "stochastic_reward": env.stochastic_reward,
         "posterior_model": posterior_model,
+        "algorithm": algorithm,
+        "ucbvi_bonus_scale": resolve_bonus_scale(ucbvi_bonus_scale),
         "transition_concentration": float(transition_concentration),
         "alpha_shared": float(alpha_shared),
         "alpha_specific": float(alpha_specific),
@@ -105,6 +141,7 @@ def init_session(
         "total_steps": 0,
         "training_reward": 0.0,
         "episode_returns": [],
+        "episode_expected_returns": [],
         "episode_lengths": [],
         "completed_episode_steps_total": 0,
         "goals_reached": 0,
@@ -179,7 +216,7 @@ def _advance_training_step(session: dict) -> dict:
         or (track_walls and wall_probabilities is None)
         or steps_since_hypothesis >= resample_interval
     ):
-        p_model, r_model = agent.sample_mdp(rng)
+        p_model, r_model, value_table, q_table = plan_hypothesis(agent, rng)
         if track_walls:
             contributions = agent.sampled_reward_contributions_by_wall_transition(
                 p_model,
@@ -189,7 +226,6 @@ def _advance_training_step(session: dict) -> dict:
                 session["hypothetical_reward_contributions"][category] += contribution
             session["hypothetical_reward_hypothesis_count"] += 1
             wall_probabilities = agent.wall_transition_probabilities(p_model)
-        value_table, q_table = agent.solve_dp(p_model, r_model)
         session["training_sampled_rewards"] = r_model
         steps_since_hypothesis = 0
 
@@ -208,6 +244,9 @@ def _advance_training_step(session: dict) -> dict:
             action,
         )
     next_state, reward, goal_reached = env.step(action)
+    expected_reward = (
+        float(sum(env.last_goal_state[2:])) if env.last_goal_state is not None else 0.0
+    )
     agent.update_model(state, action, next_state, reward, goal_reached)
     if track_walls:
         session["wall_transition_probability_sampled_sum"] += sampled_wall_probability
@@ -223,6 +262,7 @@ def _advance_training_step(session: dict) -> dict:
         completed_episode = True
         completed_episode_steps = episode_steps + 1
         session["episode_returns"].append(reward)
+        session.setdefault("episode_expected_returns", []).append(expected_reward)
         session["goals_reached"] += 1
         if env.last_goal_state is not None:
             trajectory.append(env.last_goal_state)
@@ -253,6 +293,7 @@ def _advance_training_step(session: dict) -> dict:
             completed_episode = True
             completed_episode_steps = episode_steps
             session["episode_returns"].append(0.0)
+            session.setdefault("episode_expected_returns", []).append(0.0)
             session["trajectory_history"].append(
                 {
                     "trajectory": trajectory,
@@ -287,6 +328,7 @@ def _advance_training_step(session: dict) -> dict:
         "episode_steps": completed_episode_steps,
         "completion_reason": completion_reason,
         "reward": reward,
+        "expected_reward": expected_reward,
         "sampled_wall_transition_probability": sampled_wall_probability,
         "posterior_wall_transition_probability": posterior_wall_probability,
         "greedy_wall_attempt": greedy_wall_attempt,

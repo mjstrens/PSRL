@@ -144,7 +144,7 @@ class LearningCurveAxisTests(unittest.TestCase):
                         patch("rendering.render_trajectory_history"), \
                         patch("rendering._render_learning_curve") as curve:
                     _render_current_charts(session, "viridis", 0)
-                curve.assert_called_once_with([3], [90], steps)
+                curve.assert_called_once_with([3], [90], steps, None)
 
     def test_hidden_return_and_trajectory_charts_are_not_rendered(self):
         env = DeardenMazeEnv()

@@ -19,12 +19,91 @@ from training import (
     _greedy_wall_attempt_statistics,
     init_session,
 )
+from ucbvi import GREEDY_BONUS_SCALE, THEORY_BONUS_SCALE
 
 PAPER_PHASE_STEPS = 20_000
 PAPER_PHASES = tuple(range(1, 9))
 PAPER_RUN_COUNT = 16
 BIG_MAZE_RUN_COUNT = 4
 PAPER_PROGRESS_INTERVAL = 5_000
+# fixed bonus scale per UCBVI variant
+UCBVI_MODEL_SCALES = {
+    "ucbvi_theory": THEORY_BONUS_SCALE,
+    "ucbvi_greedy": GREEDY_BONUS_SCALE,
+}
+PAPER_MODELS = ("tabular", "pooled", *UCBVI_MODEL_SCALES)
+DEFAULT_PAPER_MODELS = ("tabular", "pooled")
+MODEL_COLUMN_LABELS = {
+    "tabular": "Tabular PSRL",
+    "pooled": "Pooled PSRL",
+    "ucbvi_theory": "UCBVI-BF theory",
+    "ucbvi_greedy": "UCBVI-BF greedy",
+}
+MODEL_PROGRESS_LABELS = {
+    "tabular": "tabular",
+    "pooled": "pooled",
+    "ucbvi_theory": "UCBVI-BF theory",
+    "ucbvi_greedy": "UCBVI-BF greedy",
+}
+# evaluation-dict keys holding each model's live session, per-phase results,
+# and in-progress phase reward
+MODEL_KEYS = {
+    "tabular": ("session", "results", "phase_reward"),
+    "pooled": ("pooled_session", "pooled_results", "pooled_phase_reward"),
+    **{
+        model: (f"{model}_session", f"{model}_results", f"{model}_phase_reward")
+        for model in UCBVI_MODEL_SCALES
+    },
+}
+
+
+def _normalize_models(models) -> tuple[str, ...]:
+    selected = {str(model) for model in models}
+    unknown = selected - set(PAPER_MODELS)
+    if unknown:
+        raise ValueError(f"Unknown paper-evaluation model(s): {sorted(unknown)}")
+    if not selected:
+        raise ValueError("Select at least one model to evaluate.")
+    return tuple(model for model in PAPER_MODELS if model in selected)
+
+
+def _phase_reward_text(evaluation: dict) -> str:
+    return ", ".join(
+        f"{MODEL_PROGRESS_LABELS[model]} reward {evaluation[MODEL_KEYS[model][2]]:.1f}"
+        for model in evaluation["config"].get("models", DEFAULT_PAPER_MODELS)
+    )
+
+
+def _ucbvi_statistic_lines(evaluation: dict, model: str) -> list[str]:
+    label = MODEL_PROGRESS_LABELS[model]
+    lines = []
+    session = evaluation.get(f"{model}_session")
+    if session is not None:
+        scope = "in this run"
+        count_summary = _state_action_count_summary(session)
+        completed, average = _average_episode_duration_statistics(session)
+    else:
+        scope = "in the last completed run"
+        count_summary = evaluation.get(f"{model}_state_action_count_summary")
+        duration = evaluation.get(f"{model}_average_episode_duration_summary")
+        completed, average = (
+            (duration["completed_episodes"], duration["average_steps"])
+            if duration is not None
+            else (0, None)
+        )
+    if count_summary is not None:
+        lines.append(
+            f"{label} observed transitions per state-action pair {scope} "
+            f"(n={count_summary['pair_count']:,} pairs): "
+            f"min={count_summary['min']}, mean={count_summary['mean']:.2f}, "
+            f"max={count_summary['max']}."
+        )
+    if average is not None:
+        lines.append(
+            f"{label} average completed episode duration {scope}: "
+            f"{average:.1f} steps (n={completed:,})."
+        )
+    return lines
 
 
 def _phase_length(big_maze: bool) -> int:
@@ -78,12 +157,12 @@ def _hypothetical_reward_summary(
 
 def _paper_results_report(evaluation: dict, progress: str = "") -> str:
     config = evaluation["config"]
-    results = evaluation["results"]
-    pooled_results = evaluation["pooled_results"]
+    models = config.get("models", DEFAULT_PAPER_MODELS)
     settings = (
         f"Settings: γ={config['gamma']:g}, immediate-neighbour support="
         f"{config['neighbors_only']}, wall states={config['include_wall_states']}, "
         f"maze={'big' if config['big_maze'] else 'standard'}, "
+        f"stochastic reward={config.get('stochastic_reward', False)}, "
         f"reward prior σ₀={config['reward_prior_std']:g}, "
         f"P(reward=0)={config['zero_reward_probability']:.0%}, "
         f"reward model={'proper' if config['proper_reward_prior'] else 'legacy'}, "
@@ -94,11 +173,18 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         f"episode timeout={config['episode_step_limit'] or 'off'}, "
         f"independent runs={config['run_count']}."
     )
+    ucbvi_models = [model for model in models if model in UCBVI_MODEL_SCALES]
+    if ucbvi_models:
+        settings += " " + ", ".join(
+            f"{MODEL_PROGRESS_LABELS[model]} bonus scale={UCBVI_MODEL_SCALES[model]:g}"
+            for model in ucbvi_models
+        ) + "."
     paper_settings = (
         abs(config["gamma"] - 0.99) <= 1e-9
         and config["neighbors_only"]
         and not config["include_wall_states"]
         and not config["big_maze"]
+        and not config.get("stochastic_reward", False)
         and config["reward_prior_std"] == DEFAULT_REWARD_PRIOR_STD
         and config["zero_reward_probability"] == DEFAULT_ZERO_REWARD_PROBABILITY
         and not config["proper_reward_prior"]
@@ -122,15 +208,17 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         f"the {DP_TOLERANCE:g} tolerance, its last iterate is used as an approximation.",
         "",
     ]
-    if config["big_maze"]:
-        lines.extend([
-            "| Phase | Tabular (n / mean ± SE) | Pooled (n / mean ± SE) |",
-            "|---:|---:|---:|",
-        ])
+    model_headers = " | ".join(
+        f"{MODEL_COLUMN_LABELS[model]} (n / mean ± SE)" for model in models
+    )
+    separator = "|---:|" + "---:|" * len(models)
+    show_reference = not config["big_maze"] and not config.get("stochastic_reward", False)
+    if not show_reference:
+        lines.extend([f"| Phase | {model_headers} |", separator])
     else:
         lines.extend([
-            "| Phase | Paper Maze reference | Tabular (n / mean ± SE) | Pooled (n / mean ± SE) |",
-            "|---:|---:|---:|---:|",
+            f"| Phase | Strens 2000 published | {model_headers} |",
+            "|---:|" + "---:|" * (len(models) + 1),
         ])
     statistic_lines = []
     session = evaluation.get("session")
@@ -310,6 +398,9 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
                     f"completed run: {average_steps:.1f} steps "
                     f"(n={completed_episodes:,})."
                 )
+    for model in models:
+        if model in UCBVI_MODEL_SCALES:
+            statistic_lines.extend(_ucbvi_statistic_lines(evaluation, model))
     lines[3:3] = statistic_lines
 
     paper_values = {1: "750 ± 6", 2: "1763 ± 7", 8: "1864 ± 3"}
@@ -331,17 +422,21 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         return f"{len(values)} / {mean:.1f} ± {se_text}"
 
     for phase in PAPER_PHASES:
-        reference = "" if config["big_maze"] else f"{paper_values.get(phase, '—')} | "
+        reference = f"{paper_values.get(phase, '—')} | " if show_reference else ""
         lines.append(
             f"| {phase} | {reference}"
-            f"{phase_summary(results[phase])} | "
-            f"{phase_summary(pooled_results[phase])} |"
+            + " | ".join(
+                phase_summary(evaluation[MODEL_KEYS[model][1]][phase]) for model in models
+            )
+            + " |"
         )
     note = (
-        "Both model columns use the same run seeds. This evaluation computes SE as "
-        "sample standard deviation divided by sqrt(n); it is undefined for n < 2."
+        "All model columns use the same run seeds. This evaluation computes SE as "
+        "sample standard deviation divided by sqrt(n); it is undefined for n < 2. "
+        "Reported reward is the expected reward at each goal (the number of flags held), "
+        "not the stochastic reward the agent observes."
     )
-    if not config["big_maze"]:
+    if show_reference:
         note = (
             f"The paper reports {PAPER_RUN_COUNT} independent Maze runs. {note} "
             "The paper does not define the statistic behind its ± values. "
@@ -365,7 +460,11 @@ def reset_paper_evaluation(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    stochastic_reward: bool | None = None,
+    models: tuple[str, ...] | list[str] = DEFAULT_PAPER_MODELS,
 ):
+    models = _normalize_models(models)
+    stochastic_reward = big_maze if stochastic_reward is None else bool(stochastic_reward)
     for name, value in (
         ("transition_concentration", transition_concentration),
         ("alpha_shared", alpha_shared),
@@ -384,6 +483,7 @@ def reset_paper_evaluation(
             "neighbors_only": bool(neighbors_only),
             "include_wall_states": bool(include_wall_states),
             "big_maze": bool(big_maze),
+            "stochastic_reward": stochastic_reward,
             "reward_prior_std": float(reward_prior_std),
             "zero_reward_probability": float(zero_reward_probability),
             "proper_reward_prior": bool(proper_reward_prior),
@@ -394,6 +494,7 @@ def reset_paper_evaluation(
             "transition_concentration": float(transition_concentration),
             "alpha_shared": float(alpha_shared),
             "alpha_specific": float(alpha_specific),
+            "models": models,
         },
         "run_index": 0,
         "run_count": int(run_count),
@@ -411,6 +512,17 @@ def reset_paper_evaluation(
         "pooled_average_episode_duration_summary": None,
         "results": {phase: [] for phase in PAPER_PHASES},
         "pooled_results": {phase: [] for phase in PAPER_PHASES},
+        **{
+            key: value
+            for model in UCBVI_MODEL_SCALES
+            for key, value in (
+                (f"{model}_phase_reward", 0.0),
+                (f"{model}_session", None),
+                (f"{model}_results", {phase: [] for phase in PAPER_PHASES}),
+                (f"{model}_state_action_count_summary", None),
+                (f"{model}_average_episode_duration_summary", None),
+            )
+        },
     }
     return evaluation, _paper_results_report(evaluation)
 
@@ -422,8 +534,7 @@ def stop_paper_evaluation(evaluation: dict | None):
         f"phase {evaluation['phase']}, "
         f"{evaluation['phase_steps']:,}/"
         f"{evaluation['config'].get('phase_length', PAPER_PHASE_STEPS):,} steps, "
-        f"tabular reward {evaluation['phase_reward']:.1f}, "
-        f"pooled reward {evaluation['pooled_phase_reward']:.1f}"
+        f"{_phase_reward_text(evaluation)}"
     )
     return evaluation, _paper_results_report(evaluation, progress)
 
@@ -442,12 +553,17 @@ def run_paper_evaluation(
     proper_reward_prior: bool = False,
     reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
     big_maze: bool = False,
+    stochastic_reward: bool | None = None,
+    models: tuple[str, ...] | list[str] = DEFAULT_PAPER_MODELS,
 ):
+    models = _normalize_models(models)
+    stochastic_reward = big_maze if stochastic_reward is None else bool(stochastic_reward)
     config = {
         "gamma": float(gamma),
         "neighbors_only": bool(neighbors_only),
         "include_wall_states": bool(include_wall_states),
         "big_maze": bool(big_maze),
+        "stochastic_reward": stochastic_reward,
         "reward_prior_std": float(reward_prior_std),
         "zero_reward_probability": float(zero_reward_probability),
         "proper_reward_prior": bool(proper_reward_prior),
@@ -458,10 +574,13 @@ def run_paper_evaluation(
         "transition_concentration": float(transition_concentration),
         "alpha_shared": float(alpha_shared),
         "alpha_specific": float(alpha_specific),
+        "models": models,
     }
     previous_config = None if evaluation is None else dict(evaluation["config"])
     if previous_config is not None:
         previous_config.setdefault("phase_length", PAPER_PHASE_STEPS)
+        previous_config.setdefault("models", DEFAULT_PAPER_MODELS)
+        previous_config.setdefault("stochastic_reward", previous_config["big_maze"])
     if previous_config != config:
         evaluation, _ = reset_paper_evaluation(
             gamma,
@@ -477,53 +596,49 @@ def run_paper_evaluation(
             proper_reward_prior,
             reward_prior_kappa,
             big_maze,
+            stochastic_reward,
+            models,
         )
     else:
         evaluation["config"]["phase_length"] = config["phase_length"]
 
+    session_options = dict(
+        neighbors_only=neighbors_only,
+        include_wall_states=include_wall_states,
+        episode_step_limit=episode_step_limit,
+        reward_prior_std=reward_prior_std,
+        zero_reward_probability=zero_reward_probability,
+        transition_concentration=transition_concentration,
+        alpha_shared=alpha_shared,
+        alpha_specific=alpha_specific,
+        proper_reward_prior=proper_reward_prior,
+        reward_prior_kappa=reward_prior_kappa,
+        big_maze=big_maze,
+        stochastic_reward=stochastic_reward,
+    )
+    model_options = {
+        "tabular": {},
+        "pooled": {"posterior_model": "pooled"},
+        **{
+            model: {"algorithm": "ucbvi", "ucbvi_bonus_scale": scale}
+            for model, scale in UCBVI_MODEL_SCALES.items()
+        },
+    }
+
     while evaluation["run_index"] < evaluation["run_count"]:
-        if evaluation["session"] is None:
+        if evaluation[MODEL_KEYS[models[0]][0]] is None:
             seed = 7 + evaluation["run_index"]
-            evaluation["session"] = init_session(
-                gamma,
-                seed=seed,
-                neighbors_only=neighbors_only,
-                include_wall_states=include_wall_states,
-                episode_step_limit=episode_step_limit,
-                reward_prior_std=reward_prior_std,
-                zero_reward_probability=zero_reward_probability,
-                transition_concentration=transition_concentration,
-                alpha_shared=alpha_shared,
-                alpha_specific=alpha_specific,
-                proper_reward_prior=proper_reward_prior,
-                reward_prior_kappa=reward_prior_kappa,
-                big_maze=big_maze,
-            )
-            evaluation["pooled_session"] = init_session(
-                gamma,
-                seed=seed,
-                neighbors_only=neighbors_only,
-                include_wall_states=include_wall_states,
-                episode_step_limit=episode_step_limit,
-                reward_prior_std=reward_prior_std,
-                zero_reward_probability=zero_reward_probability,
-                posterior_model="pooled",
-                transition_concentration=transition_concentration,
-                alpha_shared=alpha_shared,
-                alpha_specific=alpha_specific,
-                proper_reward_prior=proper_reward_prior,
-                reward_prior_kappa=reward_prior_kappa,
-                big_maze=big_maze,
-            )
+            for model in models:
+                evaluation[MODEL_KEYS[model][0]] = init_session(
+                    gamma, seed=seed, **session_options, **model_options[model]
+                )
 
         phase = evaluation["phase"]
-        session = evaluation["session"]
-        pooled_session = evaluation["pooled_session"]
+        sessions = {model: evaluation[MODEL_KEYS[model][0]] for model in models}
         while evaluation["phase_steps"] < config["phase_length"]:
-            tabular_step = _advance_training_step(session)
-            pooled_step = _advance_training_step(pooled_session)
-            evaluation["phase_reward"] += tabular_step["reward"]
-            evaluation["pooled_phase_reward"] += pooled_step["reward"]
+            for model in models:
+                step = _advance_training_step(sessions[model])
+                evaluation[MODEL_KEYS[model][2]] += step.get("expected_reward", step["reward"])
             evaluation["phase_steps"] += 1
             if (
                 evaluation["phase_steps"] % PAPER_PROGRESS_INTERVAL == 0
@@ -533,55 +648,59 @@ def run_paper_evaluation(
                     evaluation,
                     f"Run {evaluation['run_index'] + 1} of {evaluation['run_count']}, "
                     f"phase {phase}: {evaluation['phase_steps']:,}/"
-                    f"{config['phase_length']:,} steps, tabular reward "
-                    f"{evaluation['phase_reward']:.1f}, pooled reward "
-                    f"{evaluation['pooled_phase_reward']:.1f}",
+                    f"{config['phase_length']:,} steps, "
+                    f"{_phase_reward_text(evaluation)}",
                 )
         evaluation["phase_steps"] = 0
 
-        evaluation["results"][phase].append(evaluation["phase_reward"])
-        evaluation["pooled_results"][phase].append(
-            evaluation["pooled_phase_reward"]
-        )
-        evaluation["phase_reward"] = 0.0
-        evaluation["pooled_phase_reward"] = 0.0
-        evaluation["state_action_count_summary"] = _state_action_count_summary(
-            session
-        )
-        evaluation["pooled_state_action_count_summary"] = (
-            _state_action_count_summary(pooled_session)
-        )
-        evaluation["hypothetical_reward_summary"] = {
-            "contributions": session["hypothetical_reward_contributions"].copy(),
-            "hypothesis_count": session["hypothetical_reward_hypothesis_count"],
-        }
-        wall_attempt_count, action_count, _ = _greedy_wall_attempt_statistics(
-            session
-        )
-        evaluation["greedy_wall_attempt_summary"] = {
-            "attempt_count": wall_attempt_count,
-            "action_count": action_count,
-        }
-        completed_episodes, average_steps = (
-            _average_episode_duration_statistics(session)
-        )
-        evaluation["average_episode_duration_summary"] = {
-            "completed_episodes": completed_episodes,
-            "average_steps": average_steps,
-        }
-        pooled_completed_episodes, pooled_average_steps = (
-            _average_episode_duration_statistics(pooled_session)
-        )
-        evaluation["pooled_average_episode_duration_summary"] = {
-            "completed_episodes": pooled_completed_episodes,
-            "average_steps": pooled_average_steps,
-        }
+        for model in models:
+            _, results_key, reward_key = MODEL_KEYS[model]
+            evaluation[results_key][phase].append(evaluation[reward_key])
+            evaluation[reward_key] = 0.0
+        for model, prefix in (
+            ("pooled", "pooled_"),
+            *((name, f"{name}_") for name in UCBVI_MODEL_SCALES),
+        ):
+            if model in sessions:
+                evaluation[f"{prefix}state_action_count_summary"] = (
+                    _state_action_count_summary(sessions[model])
+                )
+                completed_episodes, average_steps = (
+                    _average_episode_duration_statistics(sessions[model])
+                )
+                evaluation[f"{prefix}average_episode_duration_summary"] = {
+                    "completed_episodes": completed_episodes,
+                    "average_steps": average_steps,
+                }
+        if "tabular" in sessions:
+            session = sessions["tabular"]
+            evaluation["state_action_count_summary"] = _state_action_count_summary(
+                session
+            )
+            evaluation["hypothetical_reward_summary"] = {
+                "contributions": session["hypothetical_reward_contributions"].copy(),
+                "hypothesis_count": session["hypothetical_reward_hypothesis_count"],
+            }
+            wall_attempt_count, action_count, _ = _greedy_wall_attempt_statistics(
+                session
+            )
+            evaluation["greedy_wall_attempt_summary"] = {
+                "attempt_count": wall_attempt_count,
+                "action_count": action_count,
+            }
+            completed_episodes, average_steps = (
+                _average_episode_duration_statistics(session)
+            )
+            evaluation["average_episode_duration_summary"] = {
+                "completed_episodes": completed_episodes,
+                "average_steps": average_steps,
+            }
 
         if phase == max(PAPER_PHASES):
             evaluation["run_index"] += 1
             evaluation["phase"] = 1
-            evaluation["session"] = None
-            evaluation["pooled_session"] = None
+            for model in models:
+                evaluation[MODEL_KEYS[model][0]] = None
             progress = (
                 f"Completed run {evaluation['run_index']} of {evaluation['run_count']}"
             )

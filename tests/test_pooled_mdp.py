@@ -666,41 +666,41 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         existing_session = init_session(gamma=0.975)
         selected = select_big_maze(
             0.975, "tabular", MOST_VISITED_FLAG_STATES, False, False, 0.1, 0.0, 0,
-            existing_session, 1.0, 1.0, 1.0, False, 0.01, True,
+            existing_session, 1.0, 1.0, 1.0, False, 0.01, True, "psrl", 1.0,
         )
         self.assertTrue(selected[0]["env"].big_maze)
         self.assertTrue(selected[0]["env"].neighbors_only)
         self.assertEqual(selected[0]["gamma"], 0.995)
         self.assertEqual(selected[0]["agent"].gamma, 0.995)
         self.assertEqual(selected[0]["agent"].reward_prior_std, 0.005)
-        self.assertEqual(selected[-4:], (0.995, 0.975, 0.005, 0.1))
-        self.assertTrue(selected[-6]["value"])
-        self.assertFalse(selected[-6]["interactive"])
-        self.assertEqual(selected[-5]["value"], 0)
-        self.assertNotIn(MOST_VISITED_FLAG_STATES, [value for _, value in selected[-5]["choices"]])
+        self.assertEqual(selected[-5:-1], (0.995, 0.975, 0.005, 0.1))
+        self.assertTrue(selected[-7]["value"])
+        self.assertFalse(selected[-7]["interactive"])
+        self.assertEqual(selected[-6]["value"], 0)
+        self.assertNotIn(MOST_VISITED_FLAG_STATES, [value for _, value in selected[-6]["choices"]])
         self.assertEqual(_render_charts.call_args.args[2], 0)
 
         fixed = select_big_maze(
             0.985, "tabular", 3, True, False, 0.03, 0.0, 0,
-            selected[0], 1.0, 1.0, 1.0, False, 0.01, True, selected[-3], selected[-1],
+            selected[0], 1.0, 1.0, 1.0, False, 0.01, True, "psrl", 1.0, True, selected[-4], selected[-2],
         )
-        self.assertEqual(fixed[-5]["value"], 3)
-        self.assertEqual(fixed[-4:], (0.985, 0.975, 0.03, 0.1))
+        self.assertEqual(fixed[-6]["value"], 3)
+        self.assertEqual(fixed[-5:-1], (0.985, 0.975, 0.03, 0.1))
         self.assertEqual(fixed[0]["agent"].gamma, 0.985)
         self.assertEqual(fixed[0]["agent"].reward_prior_std, 0.03)
 
         standard = select_big_maze(
             0.985, "tabular", 3, True, False, 0.03, 0.0, 0,
-            fixed[0], 1.0, 1.0, 1.0, False, 0.01, False, fixed[-3], fixed[-1],
+            fixed[0], 1.0, 1.0, 1.0, False, 0.01, False, "psrl", 1.0, False, fixed[-4], fixed[-2],
         )
         self.assertFalse(standard[0]["env"].big_maze)
         self.assertEqual(standard[0]["gamma"], 0.975)
         self.assertEqual(standard[0]["agent"].gamma, 0.975)
         self.assertEqual(standard[0]["agent"].reward_prior_std, 0.1)
-        self.assertEqual(standard[-4:], (0.975, None, 0.1, None))
-        self.assertTrue(standard[-6]["interactive"])
-        self.assertEqual(standard[-5]["value"], 3)
-        self.assertIn(MOST_VISITED_FLAG_STATES, [value for _, value in standard[-5]["choices"]])
+        self.assertEqual(standard[-5:-1], (0.975, None, 0.1, None))
+        self.assertTrue(standard[-7]["interactive"])
+        self.assertEqual(standard[-6]["value"], 3)
+        self.assertIn(MOST_VISITED_FLAG_STATES, [value for _, value in standard[-6]["choices"]])
 
     def test_shared_observed_effect_pools_across_states(self):
         env = DeardenMazeEnv(slip_prob=0.0)

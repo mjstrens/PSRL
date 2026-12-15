@@ -39,6 +39,13 @@ class DeardenMazeEnv:
     }
     FLAG_COUNT = 3
     FLAG_STATE_COUNT = 1 << FLAG_COUNT
+    # flags held -> ((reward, probability), ...) at the goal when stochastic_reward is on;
+    # the means (1, 2, 3) equal the deterministic reward
+    STOCHASTIC_REWARDS = {
+        1: ((1.0, 1.0),),
+        2: ((1.0, 0.5), (3.0, 0.5)),
+        3: ((1.0, 0.75), (9.0, 0.25)),
+    }
 
     def __init__(
         self,
@@ -47,10 +54,12 @@ class DeardenMazeEnv:
         neighbors_only: bool = True,
         include_wall_states: bool = False,
         big_maze: bool = False,
+        stochastic_reward: bool | None = None,
     ):
         if big_maze and not neighbors_only:
             raise ValueError("Big Maze requires immediate-neighbour successors.")
         self.big_maze = bool(big_maze)
+        self.stochastic_reward = self.big_maze if stochastic_reward is None else bool(stochastic_reward)
         self.scale = self.BIG_MAZE_SCALE if self.big_maze else 1
         scale = self.scale
         self.rows = self.ROWS * scale
@@ -255,6 +264,19 @@ class DeardenMazeEnv:
         self.last_goal_state = None
         return self.pos
 
+    def _goal_reward(self, flag_count: int) -> float:
+        if not self.stochastic_reward or flag_count == 0:
+            return float(flag_count)
+        outcomes = self.STOCHASTIC_REWARDS[flag_count]
+        rewards, probabilities = zip(*outcomes)
+        return float(self.rng.choice(rewards, p=probabilities))
+
+    @property
+    def max_reward(self) -> float:
+        if self.stochastic_reward:
+            return max(r for outcomes in self.STOCHASTIC_REWARDS.values() for r, _ in outcomes)
+        return float(self.FLAG_COUNT)
+
     def step(self, action: int) -> tuple[tuple[int, ...], float, bool]:
         if action not in self.DELTAS:
             raise ValueError(f"Unknown action: {action}")
@@ -267,7 +289,7 @@ class DeardenMazeEnv:
 
         self.pos = self._move(self.pos, chosen_action)
         if self.pos[:2] == self.goal:
-            reward = float(sum(self.pos[2:]))
+            reward = self._goal_reward(sum(self.pos[2:]))
             self.last_goal_state = self.pos
             self.pos = self.start_state
             return self.pos, reward, True

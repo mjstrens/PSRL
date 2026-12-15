@@ -7,6 +7,28 @@ from paper_evaluation import (
 
 
 class PaperEvaluationTests(unittest.TestCase):
+    def test_model_selection_includes_ucbvi_and_skips_unselected(self):
+        parameters = (0.99, True, False, 0.1, 0.0, 0, 1)
+        evaluation, _ = reset_paper_evaluation(*parameters, models=["ucbvi_theory", "tabular"])
+        self.assertEqual(evaluation["config"]["models"], ("tabular", "ucbvi_theory"))
+        seen = []
+
+        def fake_step(session):
+            seen.append(session["algorithm"] + "/" + str(session["ucbvi_bonus_scale"]))
+            return {"reward": 1.0}
+
+        with patch("paper_evaluation.PAPER_PHASES", (1,)), \
+                patch("paper_evaluation.PAPER_PHASE_STEPS", 3), \
+                patch("paper_evaluation.PAPER_PROGRESS_INTERVAL", 100), \
+                patch("paper_evaluation._advance_training_step", new=fake_step):
+            _, report = list(run_paper_evaluation(
+                *parameters, evaluation, models=["ucbvi_theory", "tabular"],
+            ))[-1]
+        self.assertEqual(set(seen), {"psrl/1.0", "ucbvi/1.0"})
+        self.assertIn("UCBVI-BF theory (n / mean ± SE)", report)
+        self.assertNotIn("Pooled PSRL (n / mean", report)
+        with self.assertRaises(ValueError):
+            reset_paper_evaluation(*parameters, models=[])
     def test_phase_length_progress_and_both_model_step_counts(self):
         for big_maze, phase_length in ((False, 20_000), (True, 60_000)):
             with self.subTest(big_maze=big_maze):
@@ -99,8 +121,8 @@ class PaperEvaluationTests(unittest.TestCase):
         completed_evaluation, report = updates[-1]
         self.assertEqual(completed_evaluation["results"][1], [1.0])
         self.assertEqual(completed_evaluation["pooled_results"][1], [2.0])
-        self.assertIn("| Tabular (n / mean ± SE) | Pooled (n / mean ± SE) |", report)
-        self.assertIn("| Phase | Paper Maze reference |", report)
+        self.assertIn("| Tabular PSRL (n / mean ± SE) | Pooled PSRL (n / mean ± SE) |", report)
+        self.assertIn("| Phase | Strens 2000 published |", report)
         self.assertIn("| 1 | 750 ± 6 | 1 / 1.0 ± — | 1 / 2.0 ± — |", report)
 
     def test_paper_evaluation_applies_and_tracks_concentrations(self):
@@ -179,8 +201,8 @@ class PaperEvaluationTests(unittest.TestCase):
         self.assertTrue(completed["config"]["big_maze"])
         self.assertIn("maze=big", report)
         self.assertIn("settings differ from the paper defaults", report)
-        self.assertNotIn("Paper Maze reference", report)
-        self.assertIn("| Phase | Tabular (n / mean ± SE) | Pooled (n / mean ± SE) |", report)
+        self.assertNotIn("Strens 2000 published", report)
+        self.assertIn("| Phase | Tabular PSRL (n / mean ± SE) | Pooled PSRL (n / mean ± SE) |", report)
         self.assertIn("| 1 | 1 / 0.0 ± — | 1 / 0.0 ± — |", report)
         self.assertNotIn("750 ± 6", report)
         self.assertNotIn("Reference results", report)
@@ -194,7 +216,7 @@ class PaperEvaluationTests(unittest.TestCase):
             rows = [line for line in report.splitlines() if line.startswith("|")]
             self.assertEqual(len(rows), 10)
             self.assertTrue(all(len(row.split("|")) == 5 for row in rows))
-            self.assertNotIn("Paper Maze reference", report)
+            self.assertNotIn("Strens 2000 published", report)
         self.assertIn("| 2 | 2 / 2.0 ± 1.0 | 2 / 3.0 ± 1.0 |", _paper_results_report(evaluation))
 
 
