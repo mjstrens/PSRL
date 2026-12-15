@@ -24,6 +24,7 @@ from callbacks import (
     select_big_maze,
     select_reward_prior,
     set_chart_interval,
+    set_environment,
     set_expected_chart_visibility,
     set_movement_chart_visibility,
     set_reward_chart_visibility,
@@ -47,17 +48,49 @@ from training import (
     ALGORITHM_PSRL,
     ALGORITHM_UCBVI,
     DEFAULT_EPISODE_STEP_LIMIT,
+    ENVIRONMENT_DEARDEN,
+    ENVIRONMENT_RIVERSWIM,
     HYPOTHESIS_RESAMPLE_INTERVAL,
+    RIVERSWIM_EPISODE_STEPS,
 )
 from ucbvi import GREEDY_BONUS_SCALE
 
-def _learning_curve_title(big_maze: bool) -> str:
-    scale = DeardenMazeEnv.BIG_MAZE_SCALE if big_maze else 1
-    return f"Returns & Reward per {REWARD_RATE_STEPS * scale} Steps"
+def _river_swim_spec(settings: ChartSettings) -> dict | None:
+    if settings.environment != ENVIRONMENT_RIVERSWIM:
+        return None
+    return dict(settings.river_swim)
 
 
-def _update_learning_curve_title(big_maze: bool):
-    title = _learning_curve_title(big_maze)
+def _merge_model_groups(args):
+    """Join the two model checkbox groups (the last two args before settings)."""
+    *rest, model_based, model_free, settings = args
+    return [*rest, [*model_based, *model_free]], settings
+
+
+def _reset_paper_evaluation(*args):
+    evaluation_args, settings = _merge_model_groups(args)
+    return reset_paper_evaluation(*evaluation_args, river_swim=_river_swim_spec(settings))
+
+
+def _run_paper_evaluation(*args):
+    evaluation_args, settings = _merge_model_groups(args)
+    yield from run_paper_evaluation(*evaluation_args, river_swim=_river_swim_spec(settings))
+
+
+DEFAULT_ENVIRONMENT = ENVIRONMENT_RIVERSWIM
+DEFAULT_RIVERSWIM = DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM
+
+
+def _learning_curve_title(big_maze: bool, settings: ChartSettings | None = None) -> str:
+    if settings is not None and settings.environment == ENVIRONMENT_RIVERSWIM:
+        steps = 8 + 2 * int(settings.river_swim.get("n_states", 20))
+    else:
+        steps = REWARD_RATE_STEPS * (DeardenMazeEnv.BIG_MAZE_SCALE if big_maze else 1)
+    return f"Returns & Reward per {steps} Steps"
+
+
+def _update_learning_curve_title(big_maze: bool, settings: ChartSettings | None = None):
+    title = _learning_curve_title(big_maze, settings)
     return gr.update(value=f"### {title}"), gr.update(label=title)
 
 
@@ -88,7 +121,13 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
         "converge, the last iterate is used."
     )
     session_state = gr.State()
-    chart_settings_state = gr.State(ChartSettings())
+    chart_settings_state = gr.State(ChartSettings(
+        environment=DEFAULT_ENVIRONMENT,
+        river_swim={
+            "n_states": 20, "p_right": 0.35, "reward_left": 0.005,
+            "reward_right": 1.0, "episodic": False, "neighbors_only": False,
+        },
+    ))
     paper_evaluation_state = gr.State()
     standard_gamma_state = gr.State()
     standard_reward_prior_std_state = gr.State()
@@ -99,8 +138,63 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
             with gr.Row():
                 with gr.Column(scale=1):
                     with gr.Accordion("Environment", open=True):
+                        environment_dropdown = gr.Dropdown(
+                            choices=[
+                                ("Dearden Maze", ENVIRONMENT_DEARDEN),
+                                ("RiverSwim", ENVIRONMENT_RIVERSWIM),
+                            ],
+                            value=DEFAULT_ENVIRONMENT,
+                            label="Environment",
+                            info="Changing it starts a fresh session.",
+                        )
+                        with gr.Column(visible=DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM) as river_swim_group:
+                            river_mode_radio = gr.Radio(
+                                ["Continuing", "Episodic"], value="Continuing",
+                                label="Task type",
+                                info=(
+                                    "Continuing: never resets (returns reported per "
+                                    f"{RIVERSWIM_EPISODE_STEPS}-step block). Episodic: the state resets "
+                                    "to the start after the episode timeout."
+                                ),
+                            )
+                            river_any_successor_checkbox = gr.Checkbox(
+                                value=True,
+                                label="Successors can be any state",
+                                info=(
+                                    "Checked: the agent allows a transition from any state to any "
+                                    "state; unchecked: only itself and its immediate neighbours. "
+                                    "Changing this starts a fresh session."
+                                ),
+                            )
+                            river_n_states_slider = gr.Slider(
+                                2, 30, value=20, step=1,
+                                label="RiverSwim states",
+                                info="More states make the large right-bank reward harder to find.",
+                            )
+                            river_p_right_slider = gr.Slider(
+                                0.05, 0.95, value=0.35, step=0.05,
+                                label="P(swim right succeeds)",
+                                info=(
+                                    "Swimming right moves forward from interior states with this probability (paper: 0.35), "
+                                    "is swept back with 0.05, and otherwise stays. Lower is harder."
+                                ),
+                            )
+                            river_reward_left_input = gr.Number(
+                                value=0.005, label="Left-bank reward (small, easy)",
+                                info="Paid for swimming left in the first state (paper: 5/1000).",
+                            )
+                            river_reward_right_input = gr.Number(
+                                value=1.0, label="Right-bank reward (large, hard)",
+                                info="Paid when staying in the last state after swimming right (probability 0.6).",
+                            )
+                            gr.Markdown(
+                                "Osband et al. (2013) RiverSwim: starts in the first state. Episodic "
+                                "uses the episode timeout setting, or 8 + 2 ? states (20 at six "
+                                "states) when it is 0."
+                            )
                         big_maze_checkbox = gr.Checkbox(
                             value=False,
+                            visible=not DEFAULT_RIVERSWIM,
                             label="Big Maze (18×21)",
                             info=(
                                 "Split each original cell into 3×3 cells. Requires "
@@ -111,6 +205,7 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
                         )
                         stochastic_reward_checkbox = gr.Checkbox(
                             value=True,
+                            visible=not DEFAULT_RIVERSWIM,
                             label="Stochastic reward",
                             info=(
                                 "At the goal: 1 flag pays 1; 2 flags pay 1 or 3 (50/50); "
@@ -120,6 +215,7 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
                         )
                         neighbors_only_checkbox = gr.Checkbox(
                             value=True,
+                            visible=not DEFAULT_RIVERSWIM,
                             label="Limit successors to immediate neighbours",
                             info=(
                                 "Checked: self and immediate neighbours; unchecked: any state in "
@@ -129,6 +225,7 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
                         )
                         include_wall_states_checkbox = gr.Checkbox(
                             value=False,
+                            visible=not DEFAULT_RIVERSWIM,
                             label="Include wall cells as model states",
                             info=(
                                 "Wall cells can be hypothesized as successors, but the simulator "
@@ -252,6 +349,7 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
                         flag_state_dropdown = gr.Dropdown(
                             choices=FLAG_STATE_CHOICES,
                             value=MOST_VISITED_FLAG_STATES,
+                            visible=not DEFAULT_RIVERSWIM,
                             label="Flag-state value slice",
                             info="Most visited is unavailable for Big Maze.",
                         )
@@ -269,8 +367,8 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
                             info=(
                                 "Off by default; switched on automatically for the pooled model. "
                                 "Pooled mode also shows mean local transitions and counts for "
-                                "active exception state-actions in the latest hypothesis, plus "
-                                "maps of observed exceptions by location and action."
+                                "sampled exception state-actions in the latest hypothesis, plus "
+                                "maps of observed sampled exceptions by location and action."
                             ),
                         )
                         show_expected_return_checkbox = gr.Checkbox(
@@ -323,9 +421,10 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
                         type="numpy",
                         visible=False,
                     )
-                    learning_curve_title = gr.Markdown(f"### {_learning_curve_title(False)}")
+                    initial_title = _learning_curve_title(False, chart_settings_state.value)
+                    learning_curve_title = gr.Markdown(f"### {initial_title}")
                     learning_curve_out = gr.Image(
-                        label=_learning_curve_title(False),
+                        label=initial_title,
                         show_label=False,
                         type="numpy",
                     )
@@ -337,6 +436,7 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
                 "(tabular PSRL, pooled PSRL, and/or UCBVI-BF), each with "
                 f"eight {PAPER_PHASE_STEPS:,}-step phases "
                 f"({PAPER_PHASE_STEPS * DeardenMazeEnv.BIG_MAZE_SCALE:,} steps for Big Maze). "
+                "RiverSwim phases are 1,250 steps. "
                 "Progress is saved every 5,000 steps so evaluation can be paused "
                 "and resumed. The results table updates at the end of every phase; paper "
                 "reference values are available for standard-maze phases 1, 2, and 8. Concentrations "
@@ -352,16 +452,26 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
                         label="Independent runs",
                         info="The paper used 16 standard-maze runs; Big Maze defaults to 4.",
                     )
+                    paper_model_free_group = gr.CheckboxGroup(
+                        choices=[
+                            ("Q-learning (Watkins 1989, epsilon-greedy)", "qlearning"),
+                            ("Delayed Q-learning (Strehl et al. 2006, optimistic)", "delayed_q"),
+                            ("Double Q-learning (van Hasselt 2010, epsilon-greedy)", "double_q"),
+                        ],
+                        value=["qlearning"],
+                        label="Methods that do not estimate a model",
+                    )
                     paper_models_group = gr.CheckboxGroup(
                         choices=[
-                            ("Tabular PSRL", "tabular"),
-                            ("Pooled PSRL", "pooled"),
-                            ("UCBVI-BF (theory, bonus scale 1)", "ucbvi_theory"),
-                            (f"UCBVI-BF (greedy limit, bonus scale = {GREEDY_BONUS_SCALE:g})", "ucbvi_greedy"),
+                            ("Tabular PSRL (Strens 2000)", "tabular"),
+                            ("R-Max (Brafman & Tennenholtz 2002)", "rmax"),
+                            ("UCBVI-BF (Azar et al. 2017, theory bonus scale 1)", "ucbvi_theory"),
+                            (f"UCBVI-BF (Azar et al. 2017, greedy limit, bonus scale = {GREEDY_BONUS_SCALE:g})", "ucbvi_greedy"),
+                            ("Pooled PSRL (2026)", "pooled"),
                         ],
-                        value=list(DEFAULT_PAPER_MODELS),
-                        label="Models to evaluate",
-                        info="Select at least one.",
+                        value=["tabular", "rmax", "pooled"],
+                        label="Methods that estimate a model",
+                        info="Select at least one method across both groups.",
                     )
                     with gr.Row():
                         paper_evaluation_btn = gr.Button(
@@ -494,6 +604,37 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
             show_movement_heatmap_checkbox,
         ],
     )
+    environment_inputs = [
+        chart_settings_state, environment_dropdown, river_n_states_slider,
+        river_p_right_slider, river_reward_left_input, river_reward_right_input,
+        river_mode_radio, river_any_successor_checkbox,
+    ]
+    environment_outputs = [
+        river_swim_group, big_maze_checkbox, stochastic_reward_checkbox,
+        neighbors_only_checkbox, include_wall_states_checkbox, flag_state_dropdown,
+    ]
+    for environment_control, event_name in (
+        (environment_dropdown, "input"),
+        (river_n_states_slider, "release"),
+        (river_p_right_slider, "release"),
+        (river_reward_left_input, "input"),
+        (river_reward_right_input, "input"),
+        (river_mode_radio, "input"),
+        (river_any_successor_checkbox, "input"),
+    ):
+        getattr(environment_control, event_name)(
+            fn=set_environment,
+            inputs=environment_inputs,
+            outputs=environment_outputs,
+        ).then(
+            fn=_update_learning_curve_title,
+            inputs=[big_maze_checkbox, chart_settings_state],
+            outputs=[learning_curve_title, learning_curve_out],
+        ).then(
+            fn=update_flag_state,
+            inputs=base_params + [session_state] + concentration_params + additional_model_params + [chart_settings_state],
+            outputs=view_outputs,
+        )
     neighbors_only_checkbox.input(
         fn=update_flag_state,
         inputs=base_params + [session_state] + concentration_params + additional_model_params + [chart_settings_state],
@@ -510,7 +651,7 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
     )
     big_maze_checkbox.change(
         fn=_update_learning_curve_title,
-        inputs=[big_maze_checkbox],
+        inputs=[big_maze_checkbox, chart_settings_state],
         outputs=[learning_curve_title, learning_curve_out],
     )
     include_wall_states_checkbox.change(
@@ -583,15 +724,16 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
         episode_timeout_slider,
         paper_run_count_slider,
     ]
-    paper_model_inputs = paper_model_params + [stochastic_reward_checkbox, paper_models_group]
+    paper_model_inputs = paper_model_params + [stochastic_reward_checkbox, paper_models_group, paper_model_free_group]
+    paper_environment_input = [chart_settings_state]
     demo.load(
-        fn=reset_paper_evaluation,
-        inputs=paper_eval_params + concentration_params + paper_model_inputs,
+        fn=_reset_paper_evaluation,
+        inputs=paper_eval_params + concentration_params + paper_model_inputs + paper_environment_input,
         outputs=[paper_evaluation_state, paper_results_out],
     )
     paper_evaluation_event = paper_evaluation_btn.click(
-        fn=run_paper_evaluation,
-        inputs=paper_eval_params + [paper_evaluation_state] + concentration_params + paper_model_inputs,
+        fn=_run_paper_evaluation,
+        inputs=paper_eval_params + [paper_evaluation_state] + concentration_params + paper_model_inputs + paper_environment_input,
         outputs=[paper_evaluation_state, paper_results_out],
         concurrency_limit=1,
     )
@@ -602,8 +744,8 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
         cancels=[paper_evaluation_event],
     )
     reset_paper_evaluation_btn.click(
-        fn=reset_paper_evaluation,
-        inputs=paper_eval_params + concentration_params + paper_model_inputs,
+        fn=_reset_paper_evaluation,
+        inputs=paper_eval_params + concentration_params + paper_model_inputs + paper_environment_input,
         outputs=[paper_evaluation_state, paper_results_out],
     )
     big_maze_select_event.then(
@@ -612,8 +754,8 @@ with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learn
         outputs=[paper_run_count_slider, standard_paper_run_count_state],
         cancels=[paper_evaluation_event],
     ).then(
-        fn=reset_paper_evaluation,
-        inputs=paper_eval_params + concentration_params + paper_model_inputs,
+        fn=_reset_paper_evaluation,
+        inputs=paper_eval_params + concentration_params + paper_model_inputs + paper_environment_input,
         outputs=[paper_evaluation_state, paper_results_out],
     )
 

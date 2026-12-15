@@ -111,15 +111,15 @@ class ParameterVisibilityTests(unittest.TestCase):
     def test_learning_curve_title_follows_maze_size(self):
         import app
 
-        self.assertEqual(app.learning_curve_title.value, "### Returns & Reward per 30 Steps")
-        self.assertEqual(app.learning_curve_out.label, "Returns & Reward per 30 Steps")
+        self.assertEqual(app.learning_curve_title.value, "### Returns & Reward per 48 Steps")
+        self.assertEqual(app.learning_curve_out.label, "Returns & Reward per 48 Steps")
         update = next(
             event.fn for event in app.demo.fns.values()
-            if event.inputs == [app.big_maze_checkbox]
+            if event.inputs == [app.big_maze_checkbox, app.chart_settings_state]
             and event.outputs == [app.learning_curve_title, app.learning_curve_out]
         )
         for big_maze, steps in ((True, 90), (False, 30)):
-            heading, image = update(big_maze)
+            heading, image = update(big_maze, ChartSettings())
             self.assertEqual(heading["value"], f"### Returns & Reward per {steps} Steps")
             self.assertEqual(image["label"], f"Returns & Reward per {steps} Steps")
             self.assertNotIn("value", image)

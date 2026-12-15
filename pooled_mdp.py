@@ -118,14 +118,17 @@ class PooledStrensBayesianDP(StrensBayesianDP):
         )
         self._action_effects: list[tuple[tuple[int, ...], ...]] = []
         self._legal_shared_effects: list[np.ndarray] = []
-        zero_flags = (0,) * (env.state_space.n_dimensions - 2)
-        modal_locations = (
-            (0, 0),
-            (-1, 0),
-            (1, 0),
-            (0, -1),
-            (0, 1),
-        )
+        zero_flags = (0,) * max(env.state_space.n_dimensions - 2, 0)
+        if env.state_space.n_dimensions == 1:
+            modal_locations = ((0,), (-1,), (1,))
+        else:
+            modal_locations = (
+                (0, 0),
+                (-1, 0),
+                (1, 0),
+                (0, -1),
+                (0, 1),
+            )
         modal_effects = tuple(
             location + zero_flags
             for location in modal_locations

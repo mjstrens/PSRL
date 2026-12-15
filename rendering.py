@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from collections.abc import Callable
 import math
@@ -14,6 +14,11 @@ MOST_VISITED_FLAG_STATES = -1
 DEFAULT_COLORMAP = "viridis"
 LEARNING_CURVE_WINDOW = 50
 REWARD_RATE_STEPS = 30
+
+
+def reward_rate_steps_for(env) -> int:
+    """Window for reward-per-steps reporting; RiverSwim scales it with its size."""
+    return getattr(env, "reward_rate_steps", REWARD_RATE_STEPS * env.scale)
 
 try:
     import matplotlib as _mpl
@@ -213,6 +218,8 @@ def _draw_start_goal_icons(draw: ImageDraw.ImageDraw, env: DeardenMazeEnv, cell_
     font = _load_font(cell_px)
     radius = cell_px * 0.16
     for position, label in ((env.start, "S"), (env.goal, "G")):
+        if position is None:
+            continue
         cell_x = position[1] * cell_px
         cell_y = position[0] * cell_px
         center_x = cell_x + cell_px - radius - 4
@@ -594,6 +601,7 @@ def _render_learning_curve(
     episode_lengths: list[int],
     reward_rate_steps: int = REWARD_RATE_STEPS,
     expected_returns: list[float] | None = None,
+    show_average: bool = True,
 ) -> np.ndarray:
     width, height = 720, 300
     img = Image.new("RGB", (width, height), color=(248, 250, 252))
@@ -625,7 +633,7 @@ def _render_learning_curve(
         float(np.mean(values[max(0, i - window + 1):i + 1]))
         for i in range(len(values))
     ]
-    plotted_values = values + averages + reward_per_steps
+    plotted_values = values + (averages if show_average else []) + reward_per_steps
     low, high = min(plotted_values), max(plotted_values)
     y_min, y_max, ticks = _integer_axis_ticks(low, high)
 
@@ -658,7 +666,9 @@ def _render_learning_curve(
         draw.line(raw_points, fill=(59, 130, 246), width=2)
 
     average_points = [point(i, value) for i, value in enumerate(averages)]
-    if len(average_points) == 1:
+    if not show_average:
+        pass
+    elif len(average_points) == 1:
         x, y = average_points[0]
         draw.ellipse((x - 3, y - 3, x + 3, y + 3), fill=(239, 68, 68))
     else:
@@ -684,20 +694,23 @@ def _render_learning_curve(
         width=2,
     )
     draw.text((left + 131, legend_y), "Episode return", fill=(71, 85, 105), font=font)
+    rate_x = left + 275
+    if show_average:
+        draw.line(
+            [(left + 275, legend_y + 7), (left + 295, legend_y + 7)],
+            fill=(239, 68, 68),
+            width=3,
+        )
+        draw.text((left + 301, legend_y), f"Avg({LEARNING_CURVE_WINDOW})", fill=(71, 85, 105), font=font)
+        rate_x = left + 380
     draw.line(
-        [(left + 275, legend_y + 7), (left + 295, legend_y + 7)],
-        fill=(239, 68, 68),
-        width=3,
-    )
-    draw.text((left + 301, legend_y), f"Avg({LEARNING_CURVE_WINDOW})", fill=(71, 85, 105), font=font)
-    draw.line(
-        [(left + 380, legend_y + 7), (left + 400, legend_y + 7)],
+        [(rate_x, legend_y + 7), (rate_x + 20, legend_y + 7)],
         fill=(16, 185, 129),
         width=2,
     )
     draw.text(
-        (left + 406, legend_y),
-        f"Reward/{reward_rate_steps} (10 ep.)",
+        (rate_x + 26, legend_y),
+        f"Reward/{reward_rate_steps} ({LEARNING_CURVE_WINDOW} ep.)",
         fill=(71, 85, 105),
         font=font,
     )
@@ -726,6 +739,21 @@ def render_views(
         cmap_name=cmap_name,
         flag_state=flag_state,
     )
+
+def _planar(vector) -> tuple[int, int]:
+    """(row, column) of a state or effect; a 1-D vector is a single row."""
+    return (0, int(vector[0])) if len(vector) == 1 else (int(vector[0]), int(vector[1]))
+
+
+def _row_deltas(env) -> tuple[int, ...]:
+    return (0,) if env.state_space.n_dimensions == 1 else (-1, 0, 1)
+
+
+def _action_names(env) -> tuple[str, ...]:
+    return tuple(name.capitalize() for name in getattr(env, "ACTION_LABELS", ())) or (
+        "Up", "Down", "Left", "Right",
+    )
+
 
 def render_observed_movement_heatmaps(agent: StrensBayesianDP) -> np.ndarray:
     if isinstance(agent, PooledStrensBayesianDP):
@@ -756,6 +784,8 @@ def render_observed_movement_heatmaps(agent: StrensBayesianDP) -> np.ndarray:
         "Rows: row change; columns: column change. Cell color/count shows frequency; resets are separate.",
         "resets",
         lambda value: str(int(value)),
+        action_names=_action_names(agent.env),
+        row_deltas=_row_deltas(agent.env),
     )
 
 
@@ -780,8 +810,9 @@ def render_pooled_action_transition_heatmaps(
         for effect, probability in effect_means.items():
             if effect in reset_effects[action]:
                 reset_values[action] += probability
-            elif -1 <= effect[0] <= 1 and -1 <= effect[1] <= 1:
-                movement_values[action, effect[0] + 1, effect[1] + 1] += probability
+            elif -1 <= _planar(effect)[0] <= 1 and -1 <= _planar(effect)[1] <= 1:
+                dr, dc = _planar(effect)
+                movement_values[action, dr + 1, dc + 1] += probability
 
     pooled_counts = np.sum(~agent.exception_assignments, axis=0)
     return _render_action_heatmaps(
@@ -795,6 +826,8 @@ def render_pooled_action_transition_heatmaps(
             f"pooled: {pooled_counts[action]}, reset mean: {reset_values[action]:.2f}"
             for action in range(agent.env.act_dim)
         ],
+        action_names=_action_names(agent.env),
+        row_deltas=_row_deltas(agent.env),
     )
 
 
@@ -808,7 +841,7 @@ def render_exception_action_transition_heatmaps(
     for state, action in zip(*np.nonzero(agent.exception_assignments)):
         for slot in np.flatnonzero(agent.effect_mask[state, action]):
             probability = probabilities[state, action, slot]
-            dr, dc = agent.effects[state, action, slot, :2]
+            dr, dc = _planar(agent.effects[state, action, slot])
             if agent.env.reset_successors[state][action][slot]:
                 reset_values[action] += probability
             elif -1 <= dr <= 1 and -1 <= dc <= 1:
@@ -826,12 +859,14 @@ def render_exception_action_transition_heatmaps(
     return _render_action_heatmaps(
         movement_values,
         reset_values,
-        "Active exception transition means by action",
-        "Equal average per active state-action pair, including unobserved pairs; flag changes combined.",
+        "Sampled exception transition means by action",
+        "Equal average per sampled-exception state-action pair, including unobserved pairs; flag changes combined.",
         "reset mean",
         lambda value: f"{value:.2f}",
         panel_details=details,
         available=counts > 0,
+        action_names=_action_names(agent.env),
+        row_deltas=_row_deltas(agent.env),
     )
 
 
@@ -843,7 +878,7 @@ def _exception_location_counts(agent: PooledStrensBayesianDP) -> np.ndarray:
         agent.effect_counts > 0, axis=2
     )
     for state, action in zip(*np.nonzero(observed_exceptions)):
-        row, column = agent.env.states[state][:2]
+        row, column = _planar(agent.env.states[state])
         counts[action, row, column] += 1
     return counts
 
@@ -857,9 +892,14 @@ def render_exception_location_heatmaps(
     draw = ImageDraw.Draw(image)
     title_font = _load_font(64)
     label_font = _load_font(44)
-    count_font = _load_font(58 // env.scale, min_font_size=7)
+    if env.rows > 1:
+        cell_w, cell_h = 42 // env.scale, 28 // env.scale
+    else:
+        # a single row is stretched to fit the panel however many columns
+        cell_w, cell_h = min(42, 294 // env.cols), 28
+    count_font = _load_font(58 * cell_w // 42, min_font_size=7)
     draw.text(
-        (14, 8), "Observed active exceptions by location",
+        (14, 8), "Observed sampled exceptions by location",
         fill=(30, 41, 59), font=title_font,
     )
     draw.text(
@@ -869,24 +909,26 @@ def render_exception_location_heatmaps(
     )
 
     locations = set(env.locations)
+    panel_height = 222 if env.rows > 1 else 80
+    second_row_y = 58 + panel_height + 8
     for action, (panel_x, panel_y) in enumerate(
-        ((12, 58), (364, 58), (12, 288), (364, 288))
+        ((12, 58), (364, 58), (12, second_row_y), (364, second_row_y))[:env.act_dim]
     ):
         draw.rectangle(
-            (panel_x, panel_y, panel_x + 344, panel_y + 222),
+            (panel_x, panel_y, panel_x + 344, panel_y + panel_height),
             outline=(203, 213, 225),
         )
         draw.text(
             (panel_x + 8, panel_y + 5),
-            ("Up", "Down", "Left", "Right")[action],
+            _action_names(env)[action],
             fill=(30, 41, 59), font=label_font,
         )
         for row in range(env.rows):
             for column in range(env.cols):
-                left = panel_x + 25 + column * 42 // env.scale
-                top = panel_y + 38 + row * 28 // env.scale
-                right = panel_x + 25 + (column + 1) * 42 // env.scale
-                bottom = panel_y + 38 + (row + 1) * 28 // env.scale
+                left = panel_x + 25 + column * cell_w
+                top = panel_y + 38 + row * cell_h
+                right = left + cell_w
+                bottom = top + cell_h
                 box = (left, top, right, bottom)
                 if (row, column) not in locations:
                     draw.rectangle(box, fill=(30, 41, 59), outline=(71, 85, 105))
@@ -906,6 +948,8 @@ def render_exception_location_heatmaps(
                      top + (bottom - top - (bounds[3] - bounds[1])) // 2 - bounds[1]),
                     text, fill=text_color, font=count_font,
                 )
+    if env.act_dim <= 2:
+        image = image.crop((0, 0, 720, second_row_y))
     return np.asarray(image, dtype=np.uint8)
 
 
@@ -918,6 +962,8 @@ def _render_action_heatmaps(
     value_formatter: Callable[[float], str],
     panel_details: list[str] | None = None,
     available: np.ndarray | None = None,
+    action_names: tuple[str, ...] = ("Up", "Down", "Left", "Right"),
+    row_deltas: tuple[int, ...] = (-1, 0, 1),
 ) -> np.ndarray:
     width, height = 720, 520
     image = Image.new("RGB", (width, height), color=(248, 250, 252))
@@ -940,13 +986,13 @@ def _render_action_heatmaps(
         font=label_font,
     )
 
-    action_names = ("Up", "Down", "Left", "Right")
     maximum_value = float(np.max(movement_values))
     panel_width = 344
-    panel_height = 222
-    panel_positions = ((12, 58), (364, 58), (12, 288), (364, 288))
-    cell_width = 78
     cell_height = 44
+    panel_height = 56 + cell_height * len(row_deltas) + 34
+    second_row_y = 58 + panel_height + 8
+    panel_positions = ((12, 58), (364, 58), (12, second_row_y), (364, second_row_y))
+    cell_width = 78
 
     def draw_centered_text(
         text: str,
@@ -965,7 +1011,7 @@ def _render_action_heatmaps(
             font=font,
         )
 
-    for action, (panel_x, panel_y) in enumerate(panel_positions):
+    for action, (panel_x, panel_y) in enumerate(panel_positions[:len(movement_values)]):
         draw.rectangle(
             (
                 panel_x,
@@ -1000,7 +1046,7 @@ def _render_action_heatmaps(
             )
 
         values = movement_values[action]
-        for row, delta_row in enumerate((-1, 0, 1)):
+        for row, delta_row in enumerate(row_deltas):
             draw_centered_text(
                 f"dr={delta_row:+d}",
                 panel_x + 36,
@@ -1038,6 +1084,8 @@ def _render_action_heatmaps(
                     text_color,
                 )
 
+    if len(movement_values) <= 2:
+        image = image.crop((0, 0, width, second_row_y))
     return np.asarray(image, dtype=np.uint8)
 
 def _display_trajectories(session: dict) -> list[dict]:
@@ -1056,8 +1104,9 @@ def _render_current_charts(
     learning_curve = _render_learning_curve(
         session["episode_returns"],
         session["episode_lengths"],
-        REWARD_RATE_STEPS * env.scale,
+        reward_rate_steps_for(env),
         session.get("episode_expected_returns"),
+        show_average=not hasattr(env, "reward_rate_steps"),
     )
     if not show_expected and not show_trajectory:
         return None, None, learning_curve
@@ -1095,13 +1144,33 @@ def _render_current_charts(
                     )
                 )
         combined_img = render_combined_view(
-            env, mean_value_grid, policy_grid,
+            env, mean_value_grid, _arrow_policy(env, policy_grid),
             cmap_name=cmap_name, flag_state=display_flag_states,
         )
     trajectory_img = None
     if show_trajectory:
         trajectory_img = render_trajectory_history(
-            env, _display_trajectories(session), value_grid=mean_value_grid,
+            env, _grid_trajectories(env, _display_trajectories(session)),
+            value_grid=mean_value_grid,
             cmap_name=cmap_name, flag_state=display_flag_states,
         )
     return combined_img, trajectory_img, learning_curve
+
+
+def _arrow_policy(env, policy_grid: np.ndarray) -> np.ndarray:
+    """Map non-maze actions (RiverSwim left/right) onto the maze arrow codes."""
+    if not hasattr(env, "grid_state"):
+        return policy_grid
+    mapped = policy_grid.copy()
+    mapped[policy_grid == env.ACTION_LEFT] = 2
+    mapped[policy_grid == env.ACTION_RIGHT] = 3
+    return mapped
+
+
+def _grid_trajectories(env, trajectories: list[dict]) -> list[dict]:
+    if not hasattr(env, "grid_state"):
+        return trajectories
+    return [
+        {**record, "trajectory": [env.grid_state(state) for state in record["trajectory"]]}
+        for record in trajectories
+    ]

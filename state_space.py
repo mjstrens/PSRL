@@ -5,13 +5,19 @@ from numbers import Integral
 
 
 class IntegerVectorSpace:
-    """Finite set of integer vectors inside inclusive per-coordinate bounds."""
+    """Finite set of integer vectors inside inclusive per-coordinate bounds.
+
+    With ``periodic=True`` effects are offsets modulo each dimension's size
+    (for example -10..10 for 21 positions) and applying one wraps around.
+    """
 
     def __init__(
         self,
         dimensions: Sequence[tuple[str, int, int]],
         states: Iterable[Sequence[int]],
+        periodic: bool = False,
     ):
+        self.periodic = bool(periodic)
         if not dimensions:
             raise ValueError("An integer vector space needs at least one dimension.")
         if any(
@@ -90,8 +96,32 @@ class IntegerVectorSpace:
         source = self._normalize_vector(state)
         delta = self._normalize_effect(effect)
         successor = tuple(value + change for value, change in zip(source, delta))
+        if self.periodic:
+            successor = tuple(
+                lower + (value - lower) % (upper - lower + 1)
+                for value, lower, upper in zip(
+                    successor, self.lower_bounds, self.upper_bounds
+                )
+            )
         self.index_of(successor)
         return successor
+
+    def effect_between(
+        self,
+        source: Sequence[int],
+        target: Sequence[int],
+    ) -> tuple[int, ...]:
+        """Effect taking ``source`` to ``target`` (the shortest signed offset if periodic)."""
+        delta = tuple(t - s for s, t in zip(source, target))
+        if not self.periodic:
+            return delta
+        sizes = tuple(
+            upper - lower + 1
+            for lower, upper in zip(self.lower_bounds, self.upper_bounds)
+        )
+        return tuple(
+            (d + size // 2) % size - size // 2 for d, size in zip(delta, sizes)
+        )
 
     def _normalize_effect(self, effect: Sequence[int]) -> tuple[int, ...]:
         if len(effect) != self.n_dimensions:

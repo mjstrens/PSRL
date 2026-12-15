@@ -1,4 +1,4 @@
-import unittest
+﻿import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -118,7 +118,7 @@ class LearningCurveAxisTests(unittest.TestCase):
             with self.subTest(steps=steps), \
                     patch.object(ImageDraw.ImageDraw, "text", autospec=True) as text:
                 _render_learning_curve([1], [30], steps)
-                self.assertIn(f"Reward/{steps} (10 ep.)", [call.args[2] for call in text.call_args_list])
+                self.assertIn(f"Reward/{steps} (50 ep.)", [call.args[2] for call in text.call_args_list])
                 text.reset_mock()
                 _render_learning_curve([], [], steps)
                 self.assertIn(
@@ -144,7 +144,7 @@ class LearningCurveAxisTests(unittest.TestCase):
                         patch("rendering.render_trajectory_history"), \
                         patch("rendering._render_learning_curve") as curve:
                     _render_current_charts(session, "viridis", 0)
-                curve.assert_called_once_with([3], [90], steps, None)
+                curve.assert_called_once_with([3], [90], steps, None, show_average=True)
 
     def test_hidden_return_and_trajectory_charts_are_not_rendered(self):
         env = DeardenMazeEnv()

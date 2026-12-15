@@ -106,6 +106,7 @@ class DeardenMazeEnv:
         self.steps = 0
         self.successors, self.reset_successors = self._build_successors()
         self.last_goal_state = None
+        self.last_expected_reward = 0.0
 
     @property
     def n_states(self) -> int:
@@ -283,6 +284,7 @@ class DeardenMazeEnv:
 
         self.steps += 1
         self.last_goal_state = None
+        self.last_expected_reward = 0.0
         chosen_action = int(action)
         if self.slip_prob > 0.0 and self.rng.random() < self.slip_prob:
             chosen_action = int(self.rng.choice(self.PERPENDICULAR_ACTIONS[chosen_action]))
@@ -290,6 +292,7 @@ class DeardenMazeEnv:
         self.pos = self._move(self.pos, chosen_action)
         if self.pos[:2] == self.goal:
             reward = self._goal_reward(sum(self.pos[2:]))
+            self.last_expected_reward = float(sum(self.pos[2:]))
             self.last_goal_state = self.pos
             self.pos = self.start_state
             return self.pos, reward, True

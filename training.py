@@ -12,7 +12,9 @@ from bayesian_dp import (
 )
 from environment import DeardenMazeEnv
 from pooled_mdp import PooledStrensBayesianDP
+from riverswim import RiverSwimEnv
 from rendering import MAX_DISPLAYED_TRAJECTORIES
+from modelfree import MODEL_FREE_AGENTS, ModelFreeAgent
 from ucbvi import DEFAULT_BONUS_SCALE, UCBVIAgent, resolve_bonus_scale
 
 HYPOTHESIS_RESAMPLE_INTERVAL = 24
@@ -20,6 +22,19 @@ DEFAULT_EPISODE_STEP_LIMIT = 0
 Q_VALUE_NOISE_STD = 1e-6
 ALGORITHM_PSRL = "psrl"
 ALGORITHM_UCBVI = "ucbvi"
+ENVIRONMENT_DEARDEN = "dearden"
+ENVIRONMENT_RIVERSWIM = "riverswim"
+RIVERSWIM_EPISODE_STEPS = 20  # reporting block length when there is no reset
+
+
+def riverswim_episode_steps(n_states: int) -> int:
+    """Episodic timeout that gives 20 steps at the paper's six states."""
+    return 8 + 2 * int(n_states)
+
+
+def make_river_swim(params: dict | None, seed: int) -> RiverSwimEnv:
+    env_params = {k: v for k, v in (params or {}).items() if k != "episodic"}
+    return RiverSwimEnv(seed=seed, **env_params)
 
 
 def plan_hypothesis(
@@ -32,7 +47,7 @@ def plan_hypothesis(
     empirical model with exploration bonuses.
     """
     p_model, r_model = agent.sample_mdp(rng)
-    if isinstance(agent, UCBVIAgent):
+    if isinstance(agent, (UCBVIAgent, ModelFreeAgent)):
         value_table, q_table = agent.optimistic_values()
     else:
         value_table, q_table = agent.solve_dp(p_model, r_model)
@@ -69,8 +84,10 @@ def init_session(
     algorithm: str = ALGORITHM_PSRL,
     ucbvi_bonus_scale: float = DEFAULT_BONUS_SCALE,
     stochastic_reward: bool | None = None,
+    environment: str = ENVIRONMENT_DEARDEN,
+    river_swim: dict | None = None,
 ):
-    if algorithm not in (ALGORITHM_PSRL, ALGORITHM_UCBVI):
+    if algorithm not in (ALGORITHM_PSRL, ALGORITHM_UCBVI, *MODEL_FREE_AGENTS):
         raise ValueError(f"Unknown algorithm: {algorithm}")
     for name, value in (
         ("transition_concentration", transition_concentration),
@@ -79,14 +96,27 @@ def init_session(
     ):
         if not math.isfinite(value) or value <= 0.0:
             raise ValueError(f"{name} must be greater than 0.")
-    env = DeardenMazeEnv(
-        slip_prob=0.1,
-        seed=seed,
-        neighbors_only=neighbors_only,
-        include_wall_states=include_wall_states,
-        big_maze=big_maze,
-        stochastic_reward=stochastic_reward,
-    )
+    env = None
+    requested_step_limit = int(episode_step_limit)
+    if environment == ENVIRONMENT_RIVERSWIM:
+        env = make_river_swim(river_swim, seed)
+        river_episodic = bool((river_swim or {}).get("episodic", False))
+        if not river_episodic:
+            episode_step_limit = RIVERSWIM_EPISODE_STEPS
+        elif episode_step_limit == 0:
+            episode_step_limit = riverswim_episode_steps(env.n_states)
+        include_wall_states = False
+    elif environment == ENVIRONMENT_DEARDEN:
+        env = DeardenMazeEnv(
+            slip_prob=0.1,
+            seed=seed,
+            neighbors_only=neighbors_only,
+            include_wall_states=include_wall_states,
+            big_maze=big_maze,
+            stochastic_reward=stochastic_reward,
+        )
+    else:
+        raise ValueError(f"Unknown environment: {environment}")
     agent_options = {
         "env": env,
         "gamma": float(gamma),
@@ -95,7 +125,9 @@ def init_session(
         "proper_reward_prior": proper_reward_prior,
         "reward_prior_kappa": reward_prior_kappa,
     }
-    if algorithm == ALGORITHM_UCBVI:
+    if algorithm in MODEL_FREE_AGENTS:
+        agent = MODEL_FREE_AGENTS[algorithm](env, gamma=float(gamma), seed=seed + 3)
+    elif algorithm == ALGORITHM_UCBVI:
         agent = UCBVIAgent(
             env,
             gamma=float(gamma),
@@ -126,6 +158,8 @@ def init_session(
         "neighbors_only": bool(neighbors_only),
         "include_wall_states": bool(include_wall_states),
         "big_maze": bool(big_maze),
+        "environment": environment,
+        "river_swim": dict(river_swim or {}),
         "stochastic_reward": env.stochastic_reward,
         "posterior_model": posterior_model,
         "algorithm": algorithm,
@@ -138,6 +172,8 @@ def init_session(
         "proper_reward_prior": bool(proper_reward_prior),
         "reward_prior_kappa": float(reward_prior_kappa),
         "episode_step_limit": int(episode_step_limit),
+        "episode_step_limit_setting": requested_step_limit,
+        "continuing": environment == ENVIRONMENT_RIVERSWIM and not river_episodic,
         "total_steps": 0,
         "training_reward": 0.0,
         "episode_returns": [],
@@ -231,6 +267,8 @@ def _advance_training_step(session: dict) -> dict:
 
     state_index = env.pos_to_idx(state)
     action = _noisy_greedy_action(q_table[state_index], policy_rng)
+    if policy_rng.random() < getattr(agent, "exploration_epsilon", 0.0):
+        action = int(policy_rng.integers(env.act_dim))
     greedy_wall_attempt = env.would_action_hit_wall(state, action)
     session["greedy_action_count"] += 1
     if greedy_wall_attempt:
@@ -244,9 +282,9 @@ def _advance_training_step(session: dict) -> dict:
             action,
         )
     next_state, reward, goal_reached = env.step(action)
-    expected_reward = (
-        float(sum(env.last_goal_state[2:])) if env.last_goal_state is not None else 0.0
-    )
+    expected_reward = float(env.last_expected_reward)
+    session["episode_reward_sum"] = session.get("episode_reward_sum", 0.0) + reward
+    session["episode_expected_sum"] = session.get("episode_expected_sum", 0.0) + expected_reward
     agent.update_model(state, action, next_state, reward, goal_reached)
     if track_walls:
         session["wall_transition_probability_sampled_sum"] += sampled_wall_probability
@@ -261,8 +299,11 @@ def _advance_training_step(session: dict) -> dict:
     if goal_reached:
         completed_episode = True
         completed_episode_steps = episode_steps + 1
-        session["episode_returns"].append(reward)
-        session.setdefault("episode_expected_returns", []).append(expected_reward)
+        session["episode_returns"].append(session["episode_reward_sum"])
+        session.setdefault("episode_expected_returns", []).append(
+            session["episode_expected_sum"]
+        )
+        session["episode_reward_sum"] = session["episode_expected_sum"] = 0.0
         session["goals_reached"] += 1
         if env.last_goal_state is not None:
             trajectory.append(env.last_goal_state)
@@ -292,8 +333,11 @@ def _advance_training_step(session: dict) -> dict:
         ):
             completed_episode = True
             completed_episode_steps = episode_steps
-            session["episode_returns"].append(0.0)
-            session.setdefault("episode_expected_returns", []).append(0.0)
+            session["episode_returns"].append(session["episode_reward_sum"])
+            session.setdefault("episode_expected_returns", []).append(
+                session["episode_expected_sum"]
+            )
+            session["episode_reward_sum"] = session["episode_expected_sum"] = 0.0
             session["trajectory_history"].append(
                 {
                     "trajectory": trajectory,
@@ -303,13 +347,18 @@ def _advance_training_step(session: dict) -> dict:
             session["trajectory_history"] = session["trajectory_history"][
                 -MAX_DISPLAYED_TRAJECTORIES:
             ]
-            env.reset()
-            trajectory = [env.start_state]
             episode_steps = 0
-            q_table = None
-            value_table = None
-            steps_since_hypothesis = resample_interval
-            completion_reason = f"{episode_step_limit}-step timeout"
+            if session.get("continuing"):
+                # no environment reset: the block only delimits reporting
+                trajectory = [env.pos]
+                completion_reason = f"{episode_step_limit}-step block"
+            else:
+                env.reset()
+                trajectory = [env.start_state]
+                q_table = None
+                value_table = None
+                steps_since_hypothesis = resample_interval
+                completion_reason = f"{episode_step_limit}-step timeout"
 
     if completed_episode:
         session["completed_episode_steps_total"] += completed_episode_steps

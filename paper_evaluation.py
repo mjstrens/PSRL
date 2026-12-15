@@ -14,6 +14,7 @@ from bayesian_dp import (
 from environment import DeardenMazeEnv
 from pooled_mdp import PooledStrensBayesianDP
 from training import (
+    ENVIRONMENT_RIVERSWIM,
     _average_episode_duration_statistics,
     _advance_training_step,
     _greedy_wall_attempt_statistics,
@@ -31,19 +32,45 @@ UCBVI_MODEL_SCALES = {
     "ucbvi_theory": THEORY_BONUS_SCALE,
     "ucbvi_greedy": GREEDY_BONUS_SCALE,
 }
-PAPER_MODELS = ("tabular", "pooled", *UCBVI_MODEL_SCALES)
+MODEL_FREE_LABELS = {
+    "qlearning": "Q-learning",
+    "double_q": "Double Q-learning",
+    "delayed_q": "Delayed Q-learning",
+    "rmax": "R-Max",
+}
+# columns follow the UI order: model-free then model-based, oldest first
+PAPER_MODELS = (
+    "qlearning", "delayed_q", "double_q",
+    "tabular", "rmax", *UCBVI_MODEL_SCALES, "pooled",
+)
+EXTRA_MODELS = (*UCBVI_MODEL_SCALES, *MODEL_FREE_LABELS)
 DEFAULT_PAPER_MODELS = ("tabular", "pooled")
-MODEL_COLUMN_LABELS = {
+MODEL_YEARS = {
+    "qlearning": 1989,
+    "delayed_q": 2006,
+    "double_q": 2010,
+    "tabular": 2000,
+    "rmax": 2002,
+    "ucbvi_theory": 2017,
+    "ucbvi_greedy": 2017,
+    "pooled": 2026,
+}
+_MODEL_NAMES = {
     "tabular": "Tabular PSRL",
     "pooled": "Pooled PSRL",
     "ucbvi_theory": "UCBVI-BF theory",
     "ucbvi_greedy": "UCBVI-BF greedy",
+    **MODEL_FREE_LABELS,
+}
+MODEL_COLUMN_LABELS = {
+    model: f"{name} ({MODEL_YEARS[model]})" for model, name in _MODEL_NAMES.items()
 }
 MODEL_PROGRESS_LABELS = {
     "tabular": "tabular",
     "pooled": "pooled",
     "ucbvi_theory": "UCBVI-BF theory",
     "ucbvi_greedy": "UCBVI-BF greedy",
+    **MODEL_FREE_LABELS,
 }
 # evaluation-dict keys holding each model's live session, per-phase results,
 # and in-progress phase reward
@@ -52,7 +79,7 @@ MODEL_KEYS = {
     "pooled": ("pooled_session", "pooled_results", "pooled_phase_reward"),
     **{
         model: (f"{model}_session", f"{model}_results", f"{model}_phase_reward")
-        for model in UCBVI_MODEL_SCALES
+        for model in EXTRA_MODELS
     },
 }
 
@@ -106,7 +133,12 @@ def _ucbvi_statistic_lines(evaluation: dict, model: str) -> list[str]:
     return lines
 
 
-def _phase_length(big_maze: bool) -> int:
+RIVERSWIM_PHASE_STEPS = 1250
+
+
+def _phase_length(big_maze: bool, river_swim: dict | None = None) -> int:
+    if river_swim:
+        return RIVERSWIM_PHASE_STEPS
     return PAPER_PHASE_STEPS * (DeardenMazeEnv.BIG_MAZE_SCALE if big_maze else 1)
 
 
@@ -162,6 +194,11 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         f"Settings: γ={config['gamma']:g}, immediate-neighbour support="
         f"{config['neighbors_only']}, wall states={config['include_wall_states']}, "
         f"maze={'big' if config['big_maze'] else 'standard'}, "
+        + (
+            "environment=RiverSwim "
+            f"({', '.join(f'{k}={v:g}' for k, v in config['river_swim'].items())}), "
+            if config.get("river_swim") else ""
+        ) +
         f"stochastic reward={config.get('stochastic_reward', False)}, "
         f"reward prior σ₀={config['reward_prior_std']:g}, "
         f"P(reward=0)={config['zero_reward_probability']:.0%}, "
@@ -184,6 +221,7 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         and config["neighbors_only"]
         and not config["include_wall_states"]
         and not config["big_maze"]
+        and not config.get("river_swim")
         and not config.get("stochastic_reward", False)
         and config["reward_prior_std"] == DEFAULT_REWARD_PRIOR_STD
         and config["zero_reward_probability"] == DEFAULT_ZERO_REWARD_PROBABILITY
@@ -209,16 +247,20 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         "",
     ]
     model_headers = " | ".join(
-        f"{MODEL_COLUMN_LABELS[model]} (n / mean ± SE)" for model in models
+        MODEL_COLUMN_LABELS[model] for model in models
     )
-    separator = "|---:|" + "---:|" * len(models)
-    show_reference = not config["big_maze"] and not config.get("stochastic_reward", False)
+    separator = "|---:|---:|" + "---:|" * len(models)
+    show_reference = (
+        not config["big_maze"]
+        and not config.get("stochastic_reward", False)
+        and not config.get("river_swim")
+    )
     if not show_reference:
-        lines.extend([f"| Phase | {model_headers} |", separator])
+        lines.extend([f"| Phase | Runs | {model_headers} |", separator])
     else:
         lines.extend([
-            f"| Phase | Strens 2000 published | {model_headers} |",
-            "|---:|" + "---:|" * (len(models) + 1),
+            f"| Phase | Runs | Strens 2000 published | {model_headers} |",
+            "|---:|---:|" + "---:|" * (len(models) + 1),
         ])
     statistic_lines = []
     session = evaluation.get("session")
@@ -399,13 +441,12 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
                     f"(n={completed_episodes:,})."
                 )
     for model in models:
-        if model in UCBVI_MODEL_SCALES:
+        if model in EXTRA_MODELS:
             statistic_lines.extend(_ucbvi_statistic_lines(evaluation, model))
-    lines[3:3] = statistic_lines
 
     paper_values = {1: "750 ± 6", 2: "1763 ± 7", 8: "1864 ± 3"}
 
-    def phase_summary(values: list[float]) -> str:
+    def phase_summary(values: list[float], bold: bool = False) -> str:
         if not values:
             return "—"
         sample = np.asarray(values, dtype=np.float64)
@@ -419,19 +460,31 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
             else None
         )
         se_text = f"{standard_error:.1f}" if standard_error is not None else "—"
-        return f"{len(values)} / {mean:.1f} ± {se_text}"
+        text = f"{mean:.1f} ± {se_text}"
+        return f"**{text}**" if bold else text
 
     for phase in PAPER_PHASES:
         reference = f"{paper_values.get(phase, '—')} | " if show_reference else ""
+        run_count = len(evaluation[MODEL_KEYS[models[0]][1]][phase])
+        phase_values = [evaluation[MODEL_KEYS[model][1]][phase] for model in models]
+        means = [float(np.mean(values)) if values else None for values in phase_values]
+        observed_means = [mean for mean in means if mean is not None]
+        # bold the best displayed mean in the row (ties included), unless all are equal
+        rounded = {round(mean, 1) for mean in observed_means}
+        best = max(rounded) if len(rounded) > 1 else None
         lines.append(
-            f"| {phase} | {reference}"
+            f"| {phase} | {run_count or '—'} | {reference}"
             + " | ".join(
-                phase_summary(evaluation[MODEL_KEYS[model][1]][phase]) for model in models
+                phase_summary(
+                    values,
+                    bold=best is not None and mean is not None and round(mean, 1) == best,
+                )
+                for values, mean in zip(phase_values, means)
             )
             + " |"
         )
     note = (
-        "All model columns use the same run seeds. This evaluation computes SE as "
+        "The best mean in each row is bold. All model columns use the same run seeds. This evaluation computes SE as "
         "sample standard deviation divided by sqrt(n); it is undefined for n < 2. "
         "Reported reward is the expected reward at each goal (the number of flags held), "
         "not the stochastic reward the agent observes."
@@ -462,6 +515,7 @@ def reset_paper_evaluation(
     big_maze: bool = False,
     stochastic_reward: bool | None = None,
     models: tuple[str, ...] | list[str] = DEFAULT_PAPER_MODELS,
+    river_swim: dict | None = None,
 ):
     models = _normalize_models(models)
     stochastic_reward = big_maze if stochastic_reward is None else bool(stochastic_reward)
@@ -484,13 +538,14 @@ def reset_paper_evaluation(
             "include_wall_states": bool(include_wall_states),
             "big_maze": bool(big_maze),
             "stochastic_reward": stochastic_reward,
+            "river_swim": dict(river_swim) if river_swim else None,
             "reward_prior_std": float(reward_prior_std),
             "zero_reward_probability": float(zero_reward_probability),
             "proper_reward_prior": bool(proper_reward_prior),
             "reward_prior_kappa": float(reward_prior_kappa),
             "episode_step_limit": int(episode_step_limit),
             "run_count": int(run_count),
-            "phase_length": _phase_length(big_maze),
+            "phase_length": _phase_length(big_maze, river_swim),
             "transition_concentration": float(transition_concentration),
             "alpha_shared": float(alpha_shared),
             "alpha_specific": float(alpha_specific),
@@ -514,7 +569,7 @@ def reset_paper_evaluation(
         "pooled_results": {phase: [] for phase in PAPER_PHASES},
         **{
             key: value
-            for model in UCBVI_MODEL_SCALES
+            for model in EXTRA_MODELS
             for key, value in (
                 (f"{model}_phase_reward", 0.0),
                 (f"{model}_session", None),
@@ -555,6 +610,7 @@ def run_paper_evaluation(
     big_maze: bool = False,
     stochastic_reward: bool | None = None,
     models: tuple[str, ...] | list[str] = DEFAULT_PAPER_MODELS,
+    river_swim: dict | None = None,
 ):
     models = _normalize_models(models)
     stochastic_reward = big_maze if stochastic_reward is None else bool(stochastic_reward)
@@ -564,13 +620,14 @@ def run_paper_evaluation(
         "include_wall_states": bool(include_wall_states),
         "big_maze": bool(big_maze),
         "stochastic_reward": stochastic_reward,
+        "river_swim": dict(river_swim) if river_swim else None,
         "reward_prior_std": float(reward_prior_std),
         "zero_reward_probability": float(zero_reward_probability),
         "proper_reward_prior": bool(proper_reward_prior),
         "reward_prior_kappa": float(reward_prior_kappa),
         "episode_step_limit": int(episode_step_limit),
         "run_count": int(run_count),
-        "phase_length": _phase_length(big_maze),
+        "phase_length": _phase_length(big_maze, river_swim),
         "transition_concentration": float(transition_concentration),
         "alpha_shared": float(alpha_shared),
         "alpha_specific": float(alpha_specific),
@@ -580,6 +637,7 @@ def run_paper_evaluation(
     if previous_config is not None:
         previous_config.setdefault("phase_length", PAPER_PHASE_STEPS)
         previous_config.setdefault("models", DEFAULT_PAPER_MODELS)
+        previous_config.setdefault("river_swim", None)
         previous_config.setdefault("stochastic_reward", previous_config["big_maze"])
     if previous_config != config:
         evaluation, _ = reset_paper_evaluation(
@@ -598,6 +656,7 @@ def run_paper_evaluation(
             big_maze,
             stochastic_reward,
             models,
+            river_swim,
         )
     else:
         evaluation["config"]["phase_length"] = config["phase_length"]
@@ -615,6 +674,10 @@ def run_paper_evaluation(
         reward_prior_kappa=reward_prior_kappa,
         big_maze=big_maze,
         stochastic_reward=stochastic_reward,
+        **(
+            {"environment": ENVIRONMENT_RIVERSWIM, "river_swim": river_swim}
+            if river_swim else {}
+        ),
     )
     model_options = {
         "tabular": {},
@@ -623,6 +686,7 @@ def run_paper_evaluation(
             model: {"algorithm": "ucbvi", "ucbvi_bonus_scale": scale}
             for model, scale in UCBVI_MODEL_SCALES.items()
         },
+        **{model: {"algorithm": model} for model in MODEL_FREE_LABELS},
     }
 
     while evaluation["run_index"] < evaluation["run_count"]:
@@ -659,7 +723,7 @@ def run_paper_evaluation(
             evaluation[reward_key] = 0.0
         for model, prefix in (
             ("pooled", "pooled_"),
-            *((name, f"{name}_") for name in UCBVI_MODEL_SCALES),
+            *((name, f"{name}_") for name in EXTRA_MODELS),
         ):
             if model in sessions:
                 evaluation[f"{prefix}state_action_count_summary"] = (

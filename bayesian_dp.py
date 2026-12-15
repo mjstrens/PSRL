@@ -132,12 +132,8 @@ class StrensBayesianDP:
             for a in range(n_a):
                 successors = env.successors[s][a]
                 effects = [
-                    tuple(
-                        next_value - current_value
-                        for current_value, next_value in zip(
-                            env.states[s],
-                            env.states[successor],
-                        )
+                    env.state_space.effect_between(
+                        env.states[s], env.states[successor]
                     )
                     for successor in successors
                 ]
@@ -198,10 +194,7 @@ class StrensBayesianDP:
     ) -> None:
         s = self.env.pos_to_idx(state)
         a = int(action)
-        effect = tuple(
-            next_value - current_value
-            for current_value, next_value in zip(state, next_state)
-        )
+        effect = self.env.state_space.effect_between(state, next_state)
         slots = np.flatnonzero(
             self.effect_mask[s, a]
             & np.all(self.effects[s, a] == effect, axis=1)
@@ -216,8 +209,12 @@ class StrensBayesianDP:
             state[:2] == self.env.goal
             and next_state == self.env.start_state
         )
-        row_delta = next_state[0] - state[0]
-        col_delta = next_state[1] - state[1]
+        # a 1-D state is a single row
+        if len(state) == 1:
+            row_delta, col_delta = 0, next_state[0] - state[0]
+        else:
+            row_delta = next_state[0] - state[0]
+            col_delta = next_state[1] - state[1]
         if not is_reset and not (
             -1 <= row_delta <= 1 and -1 <= col_delta <= 1
         ):

@@ -18,7 +18,7 @@ from pooled_mdp import PooledStrensBayesianDP
 from rendering import (
     DEFAULT_COLORMAP,
     MOST_VISITED_FLAG_STATES,
-    REWARD_RATE_STEPS,
+    reward_rate_steps_for,
     _render_learning_curve,
     _render_current_charts,
     render_observed_movement_heatmaps,
@@ -28,7 +28,10 @@ from training import (
     ALGORITHM_PSRL,
     ALGORITHM_UCBVI,
     DEFAULT_EPISODE_STEP_LIMIT,
+    ENVIRONMENT_DEARDEN,
+    ENVIRONMENT_RIVERSWIM,
     HYPOTHESIS_RESAMPLE_INTERVAL,
+    make_river_swim,
     _average_episode_duration_statistics,
     _advance_training_step,
     _greedy_wall_attempt_statistics,
@@ -47,11 +50,26 @@ ALGORITHM_LABELS = {
 }
 
 
+def _environment_options(settings: "ChartSettings | None") -> dict:
+    if settings is None or settings.environment != ENVIRONMENT_RIVERSWIM:
+        return {}
+    return {"environment": ENVIRONMENT_RIVERSWIM, "river_swim": dict(settings.river_swim)}
+
+
 def _algorithm_settings_changed(
     session: dict, algorithm: str, ucbvi_bonus_scale: float,
     stochastic_reward: bool | None = None,
+    chart_settings: "ChartSettings | None" = None,
 ) -> bool:
     if session.get("algorithm", ALGORITHM_PSRL) != algorithm:
+        return True
+    if chart_settings is not None and (
+        session.get("environment", ENVIRONMENT_DEARDEN) != chart_settings.environment
+        or (
+            chart_settings.environment == ENVIRONMENT_RIVERSWIM
+            and session.get("river_swim") != chart_settings.river_swim
+        )
+    ):
         return True
     if (
         stochastic_reward is not None
@@ -81,25 +99,61 @@ FLAG_STATE_CHOICES = [
 
 
 class ChartSettings:
+    """Per-browser-session UI settings shared by every handler (charts and environment choice)."""
+
     def __init__(
         self, reward: bool = True, movement: bool = False, interval: int = 10,
         expected: bool = True, trajectory: bool = True,
+        environment: str = ENVIRONMENT_DEARDEN, river_swim: dict | None = None,
     ):
         self.reward = reward
         self.movement = movement
         self.interval = interval
         self.expected = expected
         self.trajectory = trajectory
+        self.environment = environment
+        self.river_swim = dict(river_swim or {})
         self.lock = RLock()
 
     def __deepcopy__(self, memo):
-        copied = ChartSettings(self.reward, self.movement, self.interval, self.expected, self.trajectory)
+        copied = ChartSettings(
+            self.reward, self.movement, self.interval, self.expected, self.trajectory,
+            self.environment, self.river_swim,
+        )
         memo[id(self)] = copied
         return copied
 
 
 def _chart_lock(settings: ChartSettings | None):
     return settings.lock if settings is not None else nullcontext()
+
+
+def set_environment(
+    settings: ChartSettings,
+    environment: str,
+    n_states: float,
+    p_right: float,
+    reward_left: float,
+    reward_right: float,
+    river_mode: str = "Continuing",
+    neighbors_only: bool = False,
+):
+    """Store the environment choice and return the matching control visibility."""
+    with settings.lock:
+        settings.environment = environment
+        settings.river_swim = {
+            "n_states": int(n_states),
+            "p_right": float(p_right),
+            "reward_left": float(reward_left),
+            "reward_right": float(reward_right),
+            "episodic": river_mode == "Episodic",
+            "neighbors_only": bool(neighbors_only),
+        }
+    river = environment == ENVIRONMENT_RIVERSWIM
+    return (
+        gr.update(visible=river),
+        *(gr.update(visible=not river) for _ in range(5)),
+    )
 
 
 def _movement_chart(agent, settings: ChartSettings | None):
@@ -279,18 +333,31 @@ def reset_agent(
         algorithm=algorithm,
         ucbvi_bonus_scale=ucbvi_bonus_scale,
         stochastic_reward=stochastic_reward,
+        **_environment_options(chart_settings),
     )
     with _chart_lock(chart_settings):
         combined_img, trajectory_img, learning_curve = _visible_charts(
             new_session, flag_state, chart_settings,
         )
         movement = _movement_chart(new_session["agent"], chart_settings)
+    env = new_session["env"]
+    environment_text = (
+        f"RiverSwim ({env.n_states} states, p_right={env.p_right:g}, "
+        f"rewards {env.reward_left:g}/{env.reward_right:g}, "
+        f"episode timeout={new_session['episode_step_limit']} moves)"
+        if new_session["environment"] == ENVIRONMENT_RIVERSWIM
+        else "the Dearden Maze environment"
+    )
     status = (
-        f"Reset to the Dearden Maze environment using {ALGORITHM_LABELS[algorithm]}"
+        f"Reset to {environment_text} using {ALGORITHM_LABELS[algorithm]}"
         f"{f' with the {posterior_model} posterior' if algorithm == ALGORITHM_PSRL else ''}: "
-        f"{new_session['env'].rows}×{new_session['env'].cols}, "
-        f"{new_session['env'].rows * new_session['env'].cols - len(new_session['env'].walls)} walkable locations, "
-        f"3 flags, 0.1 slip; "
+        + (
+            ""
+            if new_session["environment"] == ENVIRONMENT_RIVERSWIM
+            else f"{env.rows}×{env.cols}, "
+            f"{env.rows * env.cols - len(env.walls)} walkable locations, "
+            "3 flags, 0.1 slip; "
+        ) +
         f"gamma={float(gamma):g}, "
         f"reward prior sigma_0={float(reward_prior_std):g}, P(reward=0)={float(zero_reward_probability):.0%}, "
         f"reward model={'proper' if proper_reward_prior else 'legacy'}, "
@@ -332,7 +399,9 @@ def run_training(
 ):
     if (
         session is None
-        or _algorithm_settings_changed(session, algorithm, ucbvi_bonus_scale, stochastic_reward)
+        or _algorithm_settings_changed(
+            session, algorithm, ucbvi_bonus_scale, stochastic_reward, chart_settings,
+        )
         or abs(session["gamma"] - float(gamma)) > 1e-9
         or session.get("posterior_model", "tabular") != posterior_model
         or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
@@ -357,8 +426,10 @@ def run_training(
             - float(zero_reward_probability)
         )
         > 1e-12
-        or session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT)
-        != int(episode_step_limit)
+        or session.get(
+            "episode_step_limit_setting",
+            session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT),
+        ) != int(episode_step_limit)
     ):
         session = init_session(
             gamma,
@@ -377,6 +448,7 @@ def run_training(
             algorithm=algorithm,
             ucbvi_bonus_scale=ucbvi_bonus_scale,
             stochastic_reward=stochastic_reward,
+            **_environment_options(chart_settings),
         )
         yield (session, gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), None)
 
@@ -399,8 +471,9 @@ def run_training(
                     learning_curve = _render_learning_curve(
                         session["episode_returns"],
                         session["episode_lengths"],
-                        REWARD_RATE_STEPS * session["env"].scale,
+                        reward_rate_steps_for(session["env"]),
                         session.get("episode_expected_returns"),
+                        show_average=not hasattr(session["env"], "reward_rate_steps"),
                     )
                     movement, histogram = gr.skip(), gr.skip()
                 status = (
@@ -479,7 +552,9 @@ def run_rollout(
 ):
     if (
         session is None
-        or _algorithm_settings_changed(session, algorithm, ucbvi_bonus_scale, stochastic_reward)
+        or _algorithm_settings_changed(
+            session, algorithm, ucbvi_bonus_scale, stochastic_reward, chart_settings,
+        )
         or abs(session["gamma"] - float(gamma)) > 1e-9
         or session.get("posterior_model", "tabular") != posterior_model
         or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
@@ -504,8 +579,10 @@ def run_rollout(
             - float(zero_reward_probability)
         )
         > 1e-12
-        or session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT)
-        != int(episode_step_limit)
+        or session.get(
+            "episode_step_limit_setting",
+            session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT),
+        ) != int(episode_step_limit)
     ):
         session = init_session(
             gamma,
@@ -524,18 +601,23 @@ def run_rollout(
             algorithm=algorithm,
             ucbvi_bonus_scale=ucbvi_bonus_scale,
             stochastic_reward=stochastic_reward,
+            **_environment_options(chart_settings),
         )
 
     agent = session["agent"]
     rng = session["rollout_rng"]
     policy_rng = session["policy_rng"]
-    rollout_env = DeardenMazeEnv(
-        seed=int(rng.integers(0, 2**32 - 1)),
-        neighbors_only=neighbors_only,
-        include_wall_states=include_wall_states,
-        big_maze=big_maze,
-        stochastic_reward=session.get("stochastic_reward", False),
-    )
+    rollout_seed = int(rng.integers(0, 2**32 - 1))
+    if session.get("environment", ENVIRONMENT_DEARDEN) == ENVIRONMENT_RIVERSWIM:
+        rollout_env = make_river_swim(session["river_swim"], rollout_seed)
+    else:
+        rollout_env = DeardenMazeEnv(
+            seed=rollout_seed,
+            neighbors_only=neighbors_only,
+            include_wall_states=include_wall_states,
+            big_maze=big_maze,
+            stochastic_reward=session.get("stochastic_reward", False),
+        )
     trajectory = [rollout_env.pos]
     total_reward = 0.0
     rollout_steps = 0
@@ -583,8 +665,8 @@ def run_rollout(
         episode_moves += 1
         steps_since_hypothesis += 1
         if (
-            int(episode_step_limit) > 0
-            and episode_moves >= int(episode_step_limit)
+            session["episode_step_limit"] > 0
+            and episode_moves >= session["episode_step_limit"]
             and not goal_reached
         ):
             completion_reason = "timed out"
@@ -638,7 +720,9 @@ def update_flag_state(
     histogram = gr.skip()
     if (
         session is None
-        or _algorithm_settings_changed(session, algorithm, ucbvi_bonus_scale, stochastic_reward)
+        or _algorithm_settings_changed(
+            session, algorithm, ucbvi_bonus_scale, stochastic_reward, chart_settings,
+        )
         or abs(session["gamma"] - float(gamma)) > 1e-9
         or session.get("posterior_model", "tabular") != posterior_model
         or session.get("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION)
@@ -663,8 +747,10 @@ def update_flag_state(
             - float(zero_reward_probability)
         )
         > 1e-12
-        or session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT)
-        != int(episode_step_limit)
+        or session.get(
+            "episode_step_limit_setting",
+            session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT),
+        ) != int(episode_step_limit)
     ):
         session = init_session(
             gamma,
@@ -683,6 +769,7 @@ def update_flag_state(
             algorithm=algorithm,
             ucbvi_bonus_scale=ucbvi_bonus_scale,
             stochastic_reward=stochastic_reward,
+            **_environment_options(chart_settings),
         )
         histogram = session["reward_hypothesis_histogram"]
     with _chart_lock(chart_settings):
