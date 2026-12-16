@@ -7,13 +7,13 @@ import threading
 import numpy as np
 from numba import njit
 
-from bayesian_dp import (
+from algorithms.bayesian_dp import (
     DEFAULT_REWARD_PRIOR_STD,
     DEFAULT_ZERO_REWARD_PROBABILITY,
     compact_state_action,
     StrensBayesianDP,
 )
-from environment import DeardenMazeEnv
+from environments.protocol import Environment
 
 
 @njit(cache=True)
@@ -185,7 +185,7 @@ class BayesianNonparametricFactoredMDP(StrensBayesianDP):
 
     def __init__(
         self,
-        env: DeardenMazeEnv,
+        env: Environment,
         gamma: float = 0.99,
         reward_prior_std: float = DEFAULT_REWARD_PRIOR_STD,
         zero_reward_probability: float = DEFAULT_ZERO_REWARD_PROBABILITY,
@@ -257,7 +257,6 @@ class BayesianNonparametricFactoredMDP(StrensBayesianDP):
         self._base_effects = self.effects.copy()
         self._base_effect_mask = self.effect_mask.copy()
         self._base_effect_successors = self.effect_successors.copy()
-        base_wall_effect_mask = self.wall_effect_mask.copy()
         self._reset_candidate_mask = self._find_reset_candidates()
         self._normal_effect_mask = (
             self._base_effect_mask & ~self._reset_candidate_mask
@@ -292,10 +291,6 @@ class BayesianNonparametricFactoredMDP(StrensBayesianDP):
         )
         self.effect_successors[:, :, self._reset_effect_index] = env.pos_to_idx(
             env.start_state
-        )
-        self.wall_effect_mask = np.zeros(self.effect_mask.shape, dtype=bool)
-        self.wall_effect_mask[:, :, :self._reset_effect_index] = (
-            base_wall_effect_mask
         )
         self.effect_counts = np.pad(
             self.effect_counts,
@@ -348,10 +343,6 @@ class BayesianNonparametricFactoredMDP(StrensBayesianDP):
             (0, self.output_dimensions),
             dtype=np.int64,
         )
-        self._posterior_mean_wall_probabilities: dict[
-            tuple[int, int],
-            float,
-        ] | None = None
 
     def __getstate__(self) -> dict:
         with self._model_lock:
@@ -477,7 +468,6 @@ class BayesianNonparametricFactoredMDP(StrensBayesianDP):
                 )
 
             self._data_version += 1
-            self._posterior_mean_wall_probabilities = None
             transition_inputs = self._inputs_array(self.transition_inputs)
             for component in self.transition_components.values():
                 self._sync_component_gates(component, transition_inputs)
@@ -1081,7 +1071,6 @@ class BayesianNonparametricFactoredMDP(StrensBayesianDP):
             r_model = StrensBayesianDP._sample_rewards(self, rng)
             if report is not None:
                 report.append(self._reward_report(r_model))
-            self._posterior_mean_wall_probabilities = {}
             return p_model.reshape(self.effect_mask.shape), r_model
 
     def sample_mdp(
@@ -1264,35 +1253,4 @@ class BayesianNonparametricFactoredMDP(StrensBayesianDP):
             inputs, pairs = self._all_state_action_inputs()
             p_model = self._sample_transition_probabilities(inputs, pairs, None)
             r_model = self._mean_rewards()
-            wall_probabilities = self.wall_transition_probabilities(
-                p_model.reshape(self.effect_mask.shape)
-            )
-            self._posterior_mean_wall_probabilities = {
-                (state_index, action): float(wall_probabilities[state_index, action])
-                for state_index, action in np.ndindex(wall_probabilities.shape)
-            }
             return p_model.reshape(self.effect_mask.shape), r_model
-
-    def posterior_mean_wall_transition_probability(
-        self,
-        state_index: int,
-        action: int,
-    ) -> float:
-        with self._model_lock:
-            if self._posterior_mean_wall_probabilities is None:
-                self._posterior_mean_wall_probabilities = {}
-            key = (state_index, action)
-            if key not in self._posterior_mean_wall_probabilities:
-                query_inputs = np.asarray(
-                    [(*self.env.states[state_index], int(action))],
-                    dtype=np.int64,
-                )
-                probabilities = self._sample_transition_probabilities(
-                    query_inputs,
-                    [key],
-                    None,
-                )[0]
-                self._posterior_mean_wall_probabilities[key] = float(
-                    np.sum(probabilities * self.wall_effect_mask[state_index, action])
-                )
-            return self._posterior_mean_wall_probabilities[key]

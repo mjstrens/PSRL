@@ -1,26 +1,38 @@
 from __future__ import annotations
 
 import math
+from time import thread_time
 import numpy as np
 
-from bayesian_dp import (
+from algorithms.bayesian_dp import (
     DEFAULT_REWARD_PRIOR_KAPPA,
     DEFAULT_REWARD_PRIOR_STD,
     DEFAULT_TRANSITION_CONCENTRATION,
     DEFAULT_ZERO_REWARD_PROBABILITY,
-    DP_MAX_ITERATIONS,
-    DP_TOLERANCE,
 )
-from environment import DeardenMazeEnv
-from pooled_mdp import PooledStrensBayesianDP
-from training import (
+from environments.dearden_maze import DeardenMazeEnv
+from algorithms.pooled_mdp import PooledStrensBayesianDP
+from planning.value_iteration import DP_MAX_ITERATIONS, DP_TOLERANCE
+from training.loop import _average_episode_duration_statistics, _advance_training_step
+from training.session import (
+    BIG_MAZE_DEFAULT_REWARD_PRIOR_STD,
+    DEFAULT_BOSS_POSTERIOR_SAMPLES,
+    DEFAULT_POSTERIOR_SAMPLES,
+    DEFAULT_RESAMPLING_THRESHOLD,
+    DEFAULT_RIVER_SWIM_OPTIONS,
+    DEFAULT_TRAINING_PROPER_REWARD_PRIOR,
+    DEFAULT_TRAINING_STOCHASTIC_REWARD,
+    ENVIRONMENT_DEARDEN,
     ENVIRONMENT_RIVERSWIM,
-    _average_episode_duration_statistics,
-    _advance_training_step,
-    _greedy_wall_attempt_statistics,
+    RESAMPLING_COUNT_THRESHOLD,
+    RESAMPLING_FIXED_INTERVAL,
+    environment_default_gamma,
     init_session,
+    posterior_sampling_variant_name,
+    riverswim_episode_steps,
+    validate_resampling_options,
 )
-from ucbvi import GREEDY_BONUS_SCALE, THEORY_BONUS_SCALE
+from algorithms.ucbvi import GREEDY_BONUS_SCALE, THEORY_BONUS_SCALE
 
 PAPER_PHASE_STEPS = 20_000
 PAPER_PHASES = tuple(range(1, 9))
@@ -38,12 +50,13 @@ MODEL_FREE_LABELS = {
     "delayed_q": "Delayed Q-learning",
     "rmax": "R-Max",
 }
-# columns follow the UI order: model-free then model-based, oldest first
+BOSS_MODELS = {"boss_tabular": "tabular", "boss_pooled": "pooled"}
+# Columns follow the evaluation selection tree.
 PAPER_MODELS = (
+    "tabular", "pooled", *BOSS_MODELS, *UCBVI_MODEL_SCALES, "rmax",
     "qlearning", "delayed_q", "double_q",
-    "tabular", "rmax", *UCBVI_MODEL_SCALES, "pooled",
 )
-EXTRA_MODELS = (*UCBVI_MODEL_SCALES, *MODEL_FREE_LABELS)
+EXTRA_MODELS = (*BOSS_MODELS, *UCBVI_MODEL_SCALES, *MODEL_FREE_LABELS)
 DEFAULT_PAPER_MODELS = ("tabular", "pooled")
 MODEL_YEARS = {
     "qlearning": 1989,
@@ -54,22 +67,36 @@ MODEL_YEARS = {
     "ucbvi_theory": 2017,
     "ucbvi_greedy": 2017,
     "pooled": 2026,
-}
-_MODEL_NAMES = {
-    "tabular": "Tabular PSRL",
-    "pooled": "Pooled PSRL",
-    "ucbvi_theory": "UCBVI-BF theory",
-    "ucbvi_greedy": "UCBVI-BF greedy",
-    **MODEL_FREE_LABELS,
+    "boss_tabular": 2009,
+    "boss_pooled": 2009,
 }
 MODEL_COLUMN_LABELS = {
-    model: f"{name} ({MODEL_YEARS[model]})" for model, name in _MODEL_NAMES.items()
+    "tabular": "PSRL [Tabular]",
+    "pooled": "PSRL [Pooled]",
+    "boss_tabular": "BOSS [Tabular]",
+    "boss_pooled": "BOSS [Pooled]",
+    "ucbvi_theory": "UCBVI [Theory: bonus=1]",
+    "ucbvi_greedy": "UCBVI [Greedy limit: bonus=1e-6]",
+    **MODEL_FREE_LABELS,
+}
+MODEL_CITATIONS = {
+    "tabular": "Strens, 2000",
+    "pooled": "N/A, 2026",
+    "boss_tabular": "Asmuth et al., 2009",
+    "boss_pooled": "N/A, 2026",
+    "ucbvi_theory": "Azar et al., 2017",
+    "ucbvi_greedy": "Azar et al., 2017",
+    "rmax": "Brafman & Tennenholtz, 2002",
+    "qlearning": "Watkins, 1989",
+    "delayed_q": "Strehl et al., 2006",
+    "double_q": "van Hasselt, 2010",
 }
 MODEL_PROGRESS_LABELS = {
     "tabular": "tabular",
     "pooled": "pooled",
     "ucbvi_theory": "UCBVI-BF theory",
     "ucbvi_greedy": "UCBVI-BF greedy",
+    **{model: MODEL_COLUMN_LABELS[model] for model in BOSS_MODELS},
     **MODEL_FREE_LABELS,
 }
 # evaluation-dict keys holding each model's live session, per-phase results,
@@ -94,11 +121,93 @@ def _normalize_models(models) -> tuple[str, ...]:
     return tuple(model for model in PAPER_MODELS if model in selected)
 
 
-def _phase_reward_text(evaluation: dict) -> str:
-    return ", ".join(
-        f"{MODEL_PROGRESS_LABELS[model]} reward {evaluation[MODEL_KEYS[model][2]]:.1f}"
-        for model in evaluation["config"].get("models", DEFAULT_PAPER_MODELS)
-    )
+def _model_column_label(model: str, config: dict) -> str:
+    if model in ("tabular", "pooled"):
+        variant = posterior_sampling_variant_name(
+            config.get("posterior_samples", DEFAULT_POSTERIOR_SAMPLES),
+            config.get("resampling_strategy", RESAMPLING_FIXED_INTERVAL),
+        )
+        if variant != "Strens PSRL":
+            prefix = "Tabular" if model == "tabular" else "Pooled"
+            return f"{variant} [{prefix}]"
+    return MODEL_COLUMN_LABELS[model]
+
+
+def _model_citation(model: str, config: dict) -> str:
+    if model == "tabular" and _model_column_label(model, config).startswith("BOSS ["):
+        return "Asmuth et al., 2009"
+    return MODEL_CITATIONS[model]
+
+
+def _model_custom_settings(model: str, config: dict) -> str:
+    changes = []
+
+    def add(label, value, default):
+        same = (
+            math.isclose(value, default, rel_tol=1e-9, abs_tol=1e-12)
+            if isinstance(value, (int, float)) and isinstance(default, (int, float))
+            else value == default
+        )
+        if not same:
+            text = (
+                ("on" if value else "off") if isinstance(value, bool)
+                else f"{value:.3g}" if isinstance(value, (int, float))
+                else str(value)
+            )
+            changes.append(f"{label}={text}")
+
+    river = config.get("river_swim")
+    big_maze = bool(config["big_maze"]) and not river
+    posterior = BOSS_MODELS.get(model, model)
+    bayesian = posterior in ("tabular", "pooled")
+    model_based = bayesian or model in UCBVI_MODEL_SCALES or model == "rmax"
+    environment = ENVIRONMENT_RIVERSWIM if river else ENVIRONMENT_DEARDEN
+    add("γ", config["gamma"], environment_default_gamma(environment, big_maze))
+    if river:
+        for key, label in (
+            ("n_states", "states"), ("p_right", "p_right"),
+            ("reward_left", "left reward"), ("reward_right", "right reward"),
+        ):
+            default = DEFAULT_RIVER_SWIM_OPTIONS[key]
+            add(label, river.get(key, default), default)
+        episodic = bool(river.get("episodic", False))
+        add("task", "episodic" if episodic else "continuing", "continuing")
+        if episodic:
+            add(
+                "timeout", config["episode_step_limit"],
+                riverswim_episode_steps(river.get("n_states", DEFAULT_RIVER_SWIM_OPTIONS["n_states"])),
+            )
+        if model_based:
+            add("neighbour-only successors", bool(river.get("neighbors_only", False)), False)
+    else:
+        add("timeout", config["episode_step_limit"], 0)
+        add("wall states", config["include_wall_states"], False)
+        add(
+            "stochastic rewards", config["stochastic_reward"],
+            DEFAULT_TRAINING_STOCHASTIC_REWARD,
+        )
+        if model_based:
+            add("neighbour-only successors", config["neighbors_only"], True)
+    if bayesian:
+        proper = config["proper_reward_prior"]
+        add(
+            "reward prior", "proper" if proper else "legacy",
+            "proper" if DEFAULT_TRAINING_PROPER_REWARD_PRIOR else "legacy",
+        )
+        add(
+            "σ₀", config["reward_prior_std"],
+            BIG_MAZE_DEFAULT_REWARD_PRIOR_STD if big_maze else DEFAULT_REWARD_PRIOR_STD,
+        )
+        if proper:
+            add("κ₀", config["reward_prior_kappa"], DEFAULT_REWARD_PRIOR_KAPPA)
+        else:
+            add("P(reward=0)", config["zero_reward_probability"], DEFAULT_ZERO_REWARD_PROBABILITY)
+        if posterior == "tabular":
+            add("tabular α", config["transition_concentration"], DEFAULT_TRANSITION_CONCENTRATION)
+        else:
+            add("shared α", config["alpha_shared"], PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED)
+            add("local α", config["alpha_specific"], PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC)
+    return "<br>".join(changes) or "—"
 
 
 def _ucbvi_statistic_lines(evaluation: dict, model: str) -> list[str]:
@@ -152,102 +261,26 @@ def _state_action_count_summary(session: dict) -> dict[str, int | float]:
     }
 
 
-def _hypothetical_reward_summary(
-    contributions: dict[str, float],
-    hypothesis_count: int,
-) -> str:
-    total = sum(contributions.values())
-    categories = (
-        ("into wall", "into_wall"),
-        ("between wall states", "between_walls"),
-        ("out of wall", "out_of_wall"),
-        ("non-wall to non-wall", "non_wall_to_non_wall"),
-    )
-    if abs(total) < 1e-12:
-        amounts = "; ".join(
-            f"{label}={contributions[key]:.3f}"
-            for label, key in categories
-        )
-        return (
-            "Tabular positive hypothetical reward allocation across all state-action pairs "
-            f"(P × max(R, 0); n={hypothesis_count:,} sampled models; total≈0, "
-            f"proportions undefined): {amounts}."
-        )
-
-    amounts = "; ".join(
-        f"{label}={contributions[key]:.3f} "
-        f"({contributions[key] / total:.1%})"
-        for label, key in categories
-    )
-    return (
-        "Tabular positive hypothetical reward allocation across all state-action pairs "
-        f"(negative rewards ignored; P × max(R, 0); "
-        f"n={hypothesis_count:,} sampled models; total={total:.3f}): "
-        f"{amounts}."
-    )
-
-
 def _paper_results_report(evaluation: dict, progress: str = "") -> str:
     config = evaluation["config"]
     models = config.get("models", DEFAULT_PAPER_MODELS)
-    settings = (
-        f"Settings: γ={config['gamma']:g}, immediate-neighbour support="
-        f"{config['neighbors_only']}, wall states={config['include_wall_states']}, "
-        f"maze={'big' if config['big_maze'] else 'standard'}, "
-        + (
-            "environment=RiverSwim "
-            f"({', '.join(f'{k}={v:g}' for k, v in config['river_swim'].items())}), "
-            if config.get("river_swim") else ""
-        ) +
-        f"stochastic reward={config.get('stochastic_reward', False)}, "
-        f"reward prior σ₀={config['reward_prior_std']:g}, "
-        f"P(reward=0)={config['zero_reward_probability']:.0%}, "
-        f"reward model={'proper' if config['proper_reward_prior'] else 'legacy'}, "
-        f"κ₀={config['reward_prior_kappa']:g}, "
-        f"tabular α={config['transition_concentration']:g}, "
-        f"pooled shared α={config['alpha_shared']:g}, "
-        f"pooled local α={config['alpha_specific']:g}, "
-        f"episode timeout={config['episode_step_limit'] or 'off'}, "
-        f"independent runs={config['run_count']}."
+    ready = (
+        f"Ready: Run {evaluation['run_index'] + 1} of {evaluation['run_count']}, "
+        f"phase {evaluation['phase']}: {evaluation['phase_steps']:,}/"
+        f"{config.get('phase_length', PAPER_PHASE_STEPS):,} steps"
+        if evaluation["run_index"] < evaluation["run_count"]
+        else f"Completed all {evaluation['run_count']} independent runs"
     )
-    ucbvi_models = [model for model in models if model in UCBVI_MODEL_SCALES]
-    if ucbvi_models:
-        settings += " " + ", ".join(
-            f"{MODEL_PROGRESS_LABELS[model]} bonus scale={UCBVI_MODEL_SCALES[model]:g}"
-            for model in ucbvi_models
-        ) + "."
-    paper_settings = (
-        abs(config["gamma"] - 0.99) <= 1e-9
-        and config["neighbors_only"]
-        and not config["include_wall_states"]
-        and not config["big_maze"]
-        and not config.get("river_swim")
-        and not config.get("stochastic_reward", False)
-        and config["reward_prior_std"] == DEFAULT_REWARD_PRIOR_STD
-        and config["zero_reward_probability"] == DEFAULT_ZERO_REWARD_PROBABILITY
-        and not config["proper_reward_prior"]
-        and config["transition_concentration"] == DEFAULT_TRANSITION_CONCENTRATION
-        and config["episode_step_limit"] == 0
-        and config["run_count"] == PAPER_RUN_COUNT
-    )
-    comparison_note = (
-        "Paper parameter defaults are active."
-        if paper_settings
-        else "Warning: settings differ from the paper defaults; results are not a direct replication."
-    )
+    task = "RiverSwim" if config.get("river_swim") else "Big Maze" if config["big_maze"] else "Dearden Maze"
     lines = [
-        f"Progress: {progress or 'Ready'}",
-        settings,
-        comparison_note,
+        f"Progress: {progress or ready}",
         "",
-        f"Reward earned by each model within each {config.get('phase_length', PAPER_PHASE_STEPS):,}-step phase "
+        f"{task}: reward earned by each model within each {config.get('phase_length', PAPER_PHASE_STEPS):,}-step phase "
         "(mean ± standard error):",
-        f"DP value iteration is capped at {DP_MAX_ITERATIONS} sweeps; if it misses "
-        f"the {DP_TOLERANCE:g} tolerance, its last iterate is used as an approximation.",
         "",
     ]
     model_headers = " | ".join(
-        MODEL_COLUMN_LABELS[model] for model in models
+        _model_column_label(model, config) for model in models
     )
     separator = "|---:|---:|" + "---:|" * len(models)
     show_reference = (
@@ -262,38 +295,17 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
             f"| Phase | Runs | Strens 2000 published | {model_headers} |",
             "|---:|---:|" + "---:|" * (len(models) + 1),
         ])
+    citations = " | ".join(_model_citation(model, config) for model in models)
+    reference_citation = "Strens, 2000 | " if show_reference else ""
+    lines.append(f"| Author, year | | {reference_citation}{citations} |")
+    custom = " | ".join(_model_custom_settings(model, config) for model in models)
+    reference_custom = "— | " if show_reference else ""
+    lines.append(f"| Custom | | {reference_custom}{custom} |")
     statistic_lines = []
     session = evaluation.get("session")
     pooled_session = evaluation.get("pooled_session")
-    wall_metrics_enabled = bool(config["include_wall_states"])
     if session is not None:
         count_summary = _state_action_count_summary(session)
-        if wall_metrics_enabled:
-            wall_count = int(session.get("wall_transition_probability_count", 0))
-            if wall_count:
-                sampled_mean = (
-                    session["wall_transition_probability_sampled_sum"] / wall_count
-                )
-                posterior_mean = (
-                    session["wall_transition_probability_posterior_sum"] / wall_count
-                )
-                statistic_lines.append(
-                    "Tabular wall-transition P on policy-selected state-action pairs "
-                    "in this run: "
-                    f"sampled-model mean {sampled_mean:.2%}, posterior mean "
-                    f"{posterior_mean:.2%} (n={wall_count:,}).",
-                )
-            reward_contributions = session.get("hypothetical_reward_contributions")
-            hypothesis_count = int(
-                session.get("hypothetical_reward_hypothesis_count", 0)
-            )
-            wall_attempt_count, action_count, wall_attempt_proportion = (
-                _greedy_wall_attempt_statistics(session)
-            )
-        else:
-            reward_contributions = None
-            hypothesis_count = 0
-            wall_attempt_proportion = None
         completed_episodes, average_steps = (
             _average_episode_duration_statistics(session)
         )
@@ -341,51 +353,12 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
                 )
     else:
         count_summary = evaluation.get("state_action_count_summary")
-        if wall_metrics_enabled:
-            reward_summary = evaluation.get("hypothetical_reward_summary")
-            reward_contributions = (
-                reward_summary["contributions"] if reward_summary is not None else None
-            )
-            hypothesis_count = (
-                int(reward_summary["hypothesis_count"])
-                if reward_summary is not None
-                else 0
-            )
-            wall_attempt_summary = evaluation.get("greedy_wall_attempt_summary")
-            wall_attempt_count = (
-                int(wall_attempt_summary["attempt_count"])
-                if wall_attempt_summary is not None
-                else 0
-            )
-            action_count = (
-                int(wall_attempt_summary["action_count"])
-                if wall_attempt_summary is not None
-                else 0
-            )
-            wall_attempt_proportion = (
-                wall_attempt_count / action_count if action_count else None
-            )
-        else:
-            reward_contributions = None
-            hypothesis_count = 0
-            wall_attempt_proportion = None
     if count_summary is not None:
         statistic_lines.append(
             "Tabular observed transitions per state-action pair in this run "
             f"(n={count_summary['pair_count']:,} pairs): "
             f"min={count_summary['min']}, mean={count_summary['mean']:.2f}, "
             f"max={count_summary['max']}.",
-        )
-    if reward_contributions is not None and hypothesis_count:
-        statistic_lines.append(
-            _hypothetical_reward_summary(reward_contributions, hypothesis_count),
-        )
-    if wall_attempt_proportion is not None:
-        statistic_lines.append(
-            "Tabular policy-chosen commands targeting internal wall cells before slip "
-            "in this run: "
-            f"{wall_attempt_count:,}/{action_count:,} "
-            f"({wall_attempt_proportion:.2%}).",
         )
     if session is None:
         duration_summary = evaluation.get("average_episode_duration_summary")
@@ -483,11 +456,25 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
             )
             + " |"
         )
+    cpu_times = evaluation.get("cpu_times", {})
+    timing_cells = " | ".join(
+        "—" if cpu_times.get(model) is None else f"{cpu_times[model]:.1f}"
+        for model in models
+    )
+    reference_cpu = "— | " if show_reference else ""
+    lines.append(f"| Total CPU time (s) | | {reference_cpu}{timing_cells} |")
     note = (
+        "Custom lists relevant overrides from the initial Training defaults for the selected environment; "
+        "numeric values use 3 significant figures; — means none. "
+        "CPU time totals evaluation-worker-thread seconds across all phases and runs, including "
+        "initialization and planning but excluding plotting and pauses; — means unavailable. "
         "The best mean in each row is bold. All model columns use the same run seeds. This evaluation computes SE as "
         "sample standard deviation divided by sqrt(n); it is undefined for n < 2. "
-        "Reported reward is the expected reward at each goal (the number of flags held), "
-        "not the stochastic reward the agent observes."
+        "Reported reward sums the true expected reward for each visited state-action pair "
+        "(to reduce variance); "
+        "agents still learn from the rewards they observe. "
+        f"DP value iteration is capped at {DP_MAX_ITERATIONS} sweeps; if it misses "
+        f"the {DP_TOLERANCE:g} tolerance, its last iterate is used as an approximation."
     )
     if show_reference:
         note = (
@@ -516,8 +503,32 @@ def reset_paper_evaluation(
     stochastic_reward: bool | None = None,
     models: tuple[str, ...] | list[str] = DEFAULT_PAPER_MODELS,
     river_swim: dict | None = None,
+    posterior_samples: int = DEFAULT_POSTERIOR_SAMPLES,
+    resampling_strategy: str = RESAMPLING_FIXED_INTERVAL,
+    resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
+    boss_posterior_samples: int = DEFAULT_BOSS_POSTERIOR_SAMPLES,
+    boss_resampling_strategy: str = RESAMPLING_COUNT_THRESHOLD,
+    boss_resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
 ):
     models = _normalize_models(models)
+    posterior_samples, resampling_strategy, resampling_threshold = (
+        validate_resampling_options(
+            posterior_samples, resampling_strategy, resampling_threshold
+        )
+    )
+    if not any(model in ("tabular", "pooled") for model in models):
+        posterior_samples = DEFAULT_POSTERIOR_SAMPLES
+        resampling_strategy = RESAMPLING_FIXED_INTERVAL
+        resampling_threshold = DEFAULT_RESAMPLING_THRESHOLD
+    boss_posterior_samples, boss_resampling_strategy, boss_resampling_threshold = (
+        validate_resampling_options(
+            boss_posterior_samples, boss_resampling_strategy, boss_resampling_threshold
+        )
+    )
+    if not any(model in BOSS_MODELS for model in models):
+        boss_posterior_samples = DEFAULT_BOSS_POSTERIOR_SAMPLES
+        boss_resampling_strategy = RESAMPLING_COUNT_THRESHOLD
+        boss_resampling_threshold = DEFAULT_RESAMPLING_THRESHOLD
     stochastic_reward = big_maze if stochastic_reward is None else bool(stochastic_reward)
     for name, value in (
         ("transition_concentration", transition_concentration),
@@ -550,19 +561,24 @@ def reset_paper_evaluation(
             "alpha_shared": float(alpha_shared),
             "alpha_specific": float(alpha_specific),
             "models": models,
+            "posterior_samples": posterior_samples,
+            "resampling_strategy": resampling_strategy,
+            "resampling_threshold": resampling_threshold,
+            "boss_posterior_samples": boss_posterior_samples,
+            "boss_resampling_strategy": boss_resampling_strategy,
+            "boss_resampling_threshold": boss_resampling_threshold,
         },
         "run_index": 0,
         "run_count": int(run_count),
         "phase": 1,
         "phase_steps": 0,
+        "cpu_times": {model: 0.0 for model in models},
         "phase_reward": 0.0,
         "pooled_phase_reward": 0.0,
         "session": None,
         "pooled_session": None,
         "state_action_count_summary": None,
         "pooled_state_action_count_summary": None,
-        "hypothetical_reward_summary": None,
-        "greedy_wall_attempt_summary": None,
         "average_episode_duration_summary": None,
         "pooled_average_episode_duration_summary": None,
         "results": {phase: [] for phase in PAPER_PHASES},
@@ -588,8 +604,7 @@ def stop_paper_evaluation(evaluation: dict | None):
         f"Paused at run {evaluation['run_index'] + 1} of {evaluation['run_count']}, "
         f"phase {evaluation['phase']}, "
         f"{evaluation['phase_steps']:,}/"
-        f"{evaluation['config'].get('phase_length', PAPER_PHASE_STEPS):,} steps, "
-        f"{_phase_reward_text(evaluation)}"
+        f"{evaluation['config'].get('phase_length', PAPER_PHASE_STEPS):,} steps"
     )
     return evaluation, _paper_results_report(evaluation, progress)
 
@@ -611,8 +626,32 @@ def run_paper_evaluation(
     stochastic_reward: bool | None = None,
     models: tuple[str, ...] | list[str] = DEFAULT_PAPER_MODELS,
     river_swim: dict | None = None,
+    posterior_samples: int = DEFAULT_POSTERIOR_SAMPLES,
+    resampling_strategy: str = RESAMPLING_FIXED_INTERVAL,
+    resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
+    boss_posterior_samples: int = DEFAULT_BOSS_POSTERIOR_SAMPLES,
+    boss_resampling_strategy: str = RESAMPLING_COUNT_THRESHOLD,
+    boss_resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
 ):
     models = _normalize_models(models)
+    posterior_samples, resampling_strategy, resampling_threshold = (
+        validate_resampling_options(
+            posterior_samples, resampling_strategy, resampling_threshold
+        )
+    )
+    if not any(model in ("tabular", "pooled") for model in models):
+        posterior_samples = DEFAULT_POSTERIOR_SAMPLES
+        resampling_strategy = RESAMPLING_FIXED_INTERVAL
+        resampling_threshold = DEFAULT_RESAMPLING_THRESHOLD
+    boss_posterior_samples, boss_resampling_strategy, boss_resampling_threshold = (
+        validate_resampling_options(
+            boss_posterior_samples, boss_resampling_strategy, boss_resampling_threshold
+        )
+    )
+    if not any(model in BOSS_MODELS for model in models):
+        boss_posterior_samples = DEFAULT_BOSS_POSTERIOR_SAMPLES
+        boss_resampling_strategy = RESAMPLING_COUNT_THRESHOLD
+        boss_resampling_threshold = DEFAULT_RESAMPLING_THRESHOLD
     stochastic_reward = big_maze if stochastic_reward is None else bool(stochastic_reward)
     config = {
         "gamma": float(gamma),
@@ -632,6 +671,12 @@ def run_paper_evaluation(
         "alpha_shared": float(alpha_shared),
         "alpha_specific": float(alpha_specific),
         "models": models,
+        "posterior_samples": posterior_samples,
+        "resampling_strategy": resampling_strategy,
+        "resampling_threshold": resampling_threshold,
+        "boss_posterior_samples": boss_posterior_samples,
+        "boss_resampling_strategy": boss_resampling_strategy,
+        "boss_resampling_threshold": boss_resampling_threshold,
     }
     previous_config = None if evaluation is None else dict(evaluation["config"])
     if previous_config is not None:
@@ -639,6 +684,16 @@ def run_paper_evaluation(
         previous_config.setdefault("models", DEFAULT_PAPER_MODELS)
         previous_config.setdefault("river_swim", None)
         previous_config.setdefault("stochastic_reward", previous_config["big_maze"])
+        previous_config.setdefault("posterior_samples", DEFAULT_POSTERIOR_SAMPLES)
+        previous_config.setdefault(
+            "resampling_strategy", RESAMPLING_FIXED_INTERVAL
+        )
+        previous_config.setdefault(
+            "resampling_threshold", DEFAULT_RESAMPLING_THRESHOLD
+        )
+        previous_config.setdefault("boss_posterior_samples", DEFAULT_BOSS_POSTERIOR_SAMPLES)
+        previous_config.setdefault("boss_resampling_strategy", RESAMPLING_COUNT_THRESHOLD)
+        previous_config.setdefault("boss_resampling_threshold", DEFAULT_RESAMPLING_THRESHOLD)
     if previous_config != config:
         evaluation, _ = reset_paper_evaluation(
             gamma,
@@ -657,10 +712,17 @@ def run_paper_evaluation(
             stochastic_reward,
             models,
             river_swim,
+            posterior_samples,
+            resampling_strategy,
+            resampling_threshold,
+            boss_posterior_samples,
+            boss_resampling_strategy,
+            boss_resampling_threshold,
         )
     else:
         evaluation["config"]["phase_length"] = config["phase_length"]
 
+    cpu_times = evaluation.setdefault("cpu_times", {model: None for model in models})
     session_options = dict(
         neighbors_only=neighbors_only,
         include_wall_states=include_wall_states,
@@ -674,6 +736,9 @@ def run_paper_evaluation(
         reward_prior_kappa=reward_prior_kappa,
         big_maze=big_maze,
         stochastic_reward=stochastic_reward,
+        posterior_samples=posterior_samples,
+        resampling_strategy=resampling_strategy,
+        resampling_threshold=resampling_threshold,
         **(
             {"environment": ENVIRONMENT_RIVERSWIM, "river_swim": river_swim}
             if river_swim else {}
@@ -682,6 +747,15 @@ def run_paper_evaluation(
     model_options = {
         "tabular": {},
         "pooled": {"posterior_model": "pooled"},
+        **{
+            model: {
+                "posterior_model": posterior,
+                "posterior_samples": boss_posterior_samples,
+                "resampling_strategy": boss_resampling_strategy,
+                "resampling_threshold": boss_resampling_threshold,
+            }
+            for model, posterior in BOSS_MODELS.items()
+        },
         **{
             model: {"algorithm": "ucbvi", "ucbvi_bonus_scale": scale}
             for model, scale in UCBVI_MODEL_SCALES.items()
@@ -693,15 +767,23 @@ def run_paper_evaluation(
         if evaluation[MODEL_KEYS[models[0]][0]] is None:
             seed = 7 + evaluation["run_index"]
             for model in models:
+                started = thread_time()
                 evaluation[MODEL_KEYS[model][0]] = init_session(
-                    gamma, seed=seed, **session_options, **model_options[model]
+                    gamma, seed=seed, **{**session_options, **model_options[model]}
                 )
+                elapsed = thread_time() - started
+                if cpu_times[model] is not None:
+                    cpu_times[model] += elapsed
 
         phase = evaluation["phase"]
         sessions = {model: evaluation[MODEL_KEYS[model][0]] for model in models}
         while evaluation["phase_steps"] < config["phase_length"]:
             for model in models:
+                started = thread_time()
                 step = _advance_training_step(sessions[model])
+                elapsed = thread_time() - started
+                if cpu_times[model] is not None:
+                    cpu_times[model] += elapsed
                 evaluation[MODEL_KEYS[model][2]] += step.get("expected_reward", step["reward"])
             evaluation["phase_steps"] += 1
             if (
@@ -712,8 +794,7 @@ def run_paper_evaluation(
                     evaluation,
                     f"Run {evaluation['run_index'] + 1} of {evaluation['run_count']}, "
                     f"phase {phase}: {evaluation['phase_steps']:,}/"
-                    f"{config['phase_length']:,} steps, "
-                    f"{_phase_reward_text(evaluation)}",
+                    f"{config['phase_length']:,} steps",
                 )
         evaluation["phase_steps"] = 0
 
@@ -741,17 +822,6 @@ def run_paper_evaluation(
             evaluation["state_action_count_summary"] = _state_action_count_summary(
                 session
             )
-            evaluation["hypothetical_reward_summary"] = {
-                "contributions": session["hypothetical_reward_contributions"].copy(),
-                "hypothesis_count": session["hypothetical_reward_hypothesis_count"],
-            }
-            wall_attempt_count, action_count, _ = _greedy_wall_attempt_statistics(
-                session
-            )
-            evaluation["greedy_wall_attempt_summary"] = {
-                "attempt_count": wall_attempt_count,
-                "action_count": action_count,
-            }
             completed_episodes, average_steps = (
                 _average_episode_duration_statistics(session)
             )

@@ -3,7 +3,7 @@ from __future__ import annotations
 from itertools import product
 import numpy as np
 
-from state_space import IntegerVectorSpace
+from environments.state_space import IntegerVectorSpace
 
 
 class DeardenMazeEnv:
@@ -204,15 +204,6 @@ class DeardenMazeEnv:
         ):
             r, c = next_location
         return self._state_after_departure(state, (r, c))
-
-    def would_action_hit_wall(
-        self,
-        state: tuple[int, ...],
-        action: int,
-    ) -> bool:
-        r, c = state[:2]
-        dr, dc = self.DELTAS[action]
-        return (r + dr, c + dc) in self.walls
 
     def _build_successors(
         self,

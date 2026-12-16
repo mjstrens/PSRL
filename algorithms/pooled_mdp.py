@@ -5,14 +5,14 @@ import math
 import numpy as np
 from numba import njit
 
-from bayesian_dp import (
+from algorithms.bayesian_dp import (
     DEFAULT_REWARD_PRIOR_KAPPA,
     DEFAULT_REWARD_PRIOR_STD,
     DEFAULT_TRANSITION_CONCENTRATION,
     DEFAULT_ZERO_REWARD_PROBABILITY,
     StrensBayesianDP,
 )
-from environment import DeardenMazeEnv
+from environments.protocol import Environment
 
 
 @njit(cache=True)
@@ -75,7 +75,7 @@ class PooledStrensBayesianDP(StrensBayesianDP):
 
     def __init__(
         self,
-        env: DeardenMazeEnv,
+        env: Environment,
         gamma: float = 0.99,
         reward_prior_std: float = DEFAULT_REWARD_PRIOR_STD,
         zero_reward_probability: float = DEFAULT_ZERO_REWARD_PROBABILITY,
@@ -450,12 +450,3 @@ class PooledStrensBayesianDP(StrensBayesianDP):
                 self._specific_posterior_mean(state, action) / counts[action]
             )
         return counts, probabilities
-
-    def posterior_mean_wall_transition_probability(
-        self,
-        state_index: int,
-        action: int,
-    ) -> float:
-        shared_means = self._shared_posterior_means()
-        row = self._posterior_mean_row(state_index, action, shared_means)
-        return float(np.sum(row * self.wall_effect_mask[state_index, action]))

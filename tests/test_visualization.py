@@ -1,11 +1,11 @@
-﻿import unittest
+import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from environment import DeardenMazeEnv
-from rendering import (
+from environments.dearden_maze import DeardenMazeEnv
+from visualization.rendering import (
     MOST_VISITED_FLAG_STATES,
     _draw_flag_icons,
     _heatmap_value_font,
@@ -22,6 +22,33 @@ from rendering import (
     render_sampled_reward_histogram,
     render_trajectory_history,
 )
+
+
+class BaselineValueChartTests(unittest.TestCase):
+    def test_value_charts_use_learned_q_without_planning_or_mutating_the_agent(self):
+        from algorithms.modelfree import MODEL_FREE_AGENTS
+        from training.session import init_session
+
+        for algorithm in MODEL_FREE_AGENTS:
+            with self.subTest(algorithm=algorithm):
+                session = init_session(
+                    0.9, algorithm=algorithm, environment="riverswim",
+                    river_swim={"n_states": 4},
+                )
+                agent = session["agent"]
+                expected_q = np.arange(agent.Q.size, dtype=float).reshape(agent.Q.shape)
+                agent.Q[:] = expected_q
+                with patch.object(agent, "posterior_mean_mdp", side_effect=AssertionError), \
+                        patch.object(agent, "solve_dp", side_effect=AssertionError), \
+                        patch.object(agent, "sample_mdp", side_effect=AssertionError):
+                    combined, trajectory, _ = _render_current_charts(session, "viridis", 0)
+                np.testing.assert_array_equal(session["current_q_table"], expected_q)
+                np.testing.assert_array_equal(
+                    session["current_value_table"], expected_q.max(axis=1)
+                )
+                np.testing.assert_array_equal(agent.Q, expected_q)
+                self.assertEqual(combined.shape[:2], (64, 256))
+                self.assertEqual(trajectory.shape[:2], (64, 256))
 
 
 class RewardHistogramTests(unittest.TestCase):
@@ -140,9 +167,9 @@ class LearningCurveAxisTests(unittest.TestCase):
                     "env": env, "agent": agent, "trajectory_history": [],
                     "episode_returns": [3], "episode_lengths": [90],
                 }
-                with patch("rendering.render_combined_view"), \
-                        patch("rendering.render_trajectory_history"), \
-                        patch("rendering._render_learning_curve") as curve:
+                with patch("visualization.rendering.render_combined_view"), \
+                        patch("visualization.rendering.render_trajectory_history"), \
+                        patch("visualization.rendering._render_learning_curve") as curve:
                     _render_current_charts(session, "viridis", 0)
                 curve.assert_called_once_with([3], [90], steps, None, show_average=True)
 
@@ -157,8 +184,8 @@ class LearningCurveAxisTests(unittest.TestCase):
             "env": env, "agent": agent, "trajectory_history": [],
             "episode_returns": [], "episode_lengths": [],
         }
-        with patch("rendering.render_combined_view") as expected, \
-                patch("rendering.render_trajectory_history") as trajectory:
+        with patch("visualization.rendering.render_combined_view") as expected, \
+                patch("visualization.rendering.render_trajectory_history") as trajectory:
             _render_current_charts(session, "viridis", 0, False, False)
             agent.posterior_mean_mdp.assert_not_called()
             expected.assert_not_called()
@@ -178,7 +205,7 @@ class LearningCurveAxisTests(unittest.TestCase):
                 env = DeardenMazeEnv(big_maze=big_maze, include_wall_states=True)
                 counts = np.zeros((env.act_dim, env.rows, env.cols), dtype=np.int32)
                 counts[:, -1, -1] = [1, 2, 3, 4]
-                with patch("rendering._exception_location_counts", return_value=counts):
+                with patch("visualization.rendering._exception_location_counts", return_value=counts):
                     image = render_exception_location_heatmaps(Mock(env=env))
 
                 self.assertEqual(image.shape, (520, 720, 3))

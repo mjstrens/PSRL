@@ -26,10 +26,14 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import njit
 
-from bayesian_dp import DP_MAX_ITERATIONS, DP_TOLERANCE, StrensBayesianDP
-from environment import DeardenMazeEnv
+from algorithms.bayesian_dp import StrensBayesianDP
+from environments.protocol import Environment
+from planning.value_iteration import (
+    DP_MAX_ITERATIONS,
+    DP_TOLERANCE,
+    optimistic_value_iteration,
+)
 
 BONUS_TYPES = ("bernstein", "simplified")
 THEORY_BONUS_SCALE = 1.0
@@ -45,67 +49,10 @@ def resolve_bonus_scale(value: float | bool) -> float:
     return float(value)
 
 
-@njit(cache=True)
-def _optimistic_value_iteration(
-    p_model: np.ndarray,
-    successors: np.ndarray,
-    r_hat: np.ndarray,
-    static_bonus: np.ndarray,
-    counts: np.ndarray,
-    q_table: np.ndarray,
-    gamma: float,
-    v_max: float,
-    scale: float,
-    log_term: float,
-    use_variance: bool,
-    tol: float,
-    max_iters: int,
-) -> tuple[int, bool]:
-    n_states, n_actions, n_effects = p_model.shape
-    values = np.empty(n_states, dtype=np.float64)
-    new_q = np.empty_like(q_table)
-    for iteration in range(1, max_iters + 1):
-        for state in range(n_states):
-            best = q_table[state, 0]
-            for action in range(1, n_actions):
-                if q_table[state, action] > best:
-                    best = q_table[state, action]
-            values[state] = best
-        difference = 0.0
-        for state in range(n_states):
-            for action in range(n_actions):
-                n = counts[state, action]
-                if n <= 0.0:
-                    new_q[state, action] = v_max
-                else:
-                    mean = 0.0
-                    second = 0.0
-                    for effect in range(n_effects):
-                        value = values[successors[state, action, effect]]
-                        probability = p_model[state, action, effect]
-                        mean += probability * value
-                        second += probability * value * value
-                    bonus = static_bonus[state, action]
-                    if use_variance:
-                        variance = max(second - mean * mean, 0.0)
-                        bonus += math.sqrt(8.0 * log_term * variance / n)
-                    bonus = min(scale * bonus, v_max)
-                    new_q[state, action] = min(
-                        r_hat[state, action] + bonus + gamma * mean, v_max
-                    )
-                difference = max(
-                    difference, abs(new_q[state, action] - q_table[state, action])
-                )
-        q_table[:, :] = new_q
-        if difference < tol:
-            return iteration, True
-    return max_iters, False
-
-
 class UCBVIAgent(StrensBayesianDP):
     def __init__(
         self,
-        env: DeardenMazeEnv,
+        env: Environment,
         gamma: float = 0.99,
         bonus_type: str = "bernstein",
         bonus_scale_factor: float = DEFAULT_BONUS_SCALE,
@@ -154,14 +101,6 @@ class UCBVIAgent(StrensBayesianDP):
         """Maximum-likelihood model (no prior); named for interface compatibility."""
         return self._empirical_transitions(), self._mean_rewards()
 
-    def posterior_mean_wall_transition_probability(
-        self,
-        state_index: int,
-        action: int,
-    ) -> float:
-        p_model = self._empirical_transitions()[state_index, action]
-        return float(np.sum(p_model * self.wall_effect_mask[state_index, action]))
-
     def _log_term(self) -> float:
         total = float(self.r_counts.sum())
         return math.log(
@@ -196,7 +135,7 @@ class UCBVIAgent(StrensBayesianDP):
         p_model = self._empirical_transitions()
         r_hat = self._mean_rewards()
         static = self._static_bonus(p_model)
-        self.last_solve_iterations, self.last_solve_converged = _optimistic_value_iteration(
+        self.last_solve_iterations, self.last_solve_converged = optimistic_value_iteration(
             p_model,
             self.effect_successors,
             r_hat,

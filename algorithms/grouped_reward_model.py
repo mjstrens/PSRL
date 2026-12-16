@@ -22,7 +22,7 @@ import math
 
 import numpy as np
 
-from factored_mdp import _component_log_prior
+from algorithms.factored_mdp import _component_log_prior
 
 
 def _normal_posterior(

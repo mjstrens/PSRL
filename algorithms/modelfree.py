@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from bayesian_dp import DP_MAX_ITERATIONS, DP_TOLERANCE, StrensBayesianDP
-from environment import DeardenMazeEnv
+from algorithms.bayesian_dp import StrensBayesianDP
+from planning.value_iteration import DP_MAX_ITERATIONS, DP_TOLERANCE
+from environments.protocol import Environment
 
 DEFAULT_EPSILON = 0.1
 LEARNING_RATE_POWER = 0.6
@@ -28,7 +29,7 @@ class ModelFreeAgent(StrensBayesianDP):
 
     def __init__(
         self,
-        env: DeardenMazeEnv,
+        env: Environment,
         gamma: float = 0.99,
         seed: int = 0,
         reward_max: float | None = None,
@@ -108,7 +109,7 @@ class DoubleQLearningAgent(ModelFreeAgent):
 class DelayedQLearningAgent(ModelFreeAgent):
     def __init__(
         self,
-        env,
+        env: Environment,
         gamma: float = 0.99,
         seed: int = 0,
         reward_max: float | None = None,
@@ -154,7 +155,7 @@ class RMaxAgent(ModelFreeAgent):
     valued at v_max until visited ``known_count`` times; plans on the
     empirical model every time the training loop replans."""
 
-    def __init__(self, env, gamma=0.99, seed=0, reward_max=None,
+    def __init__(self, env: Environment, gamma=0.99, seed=0, reward_max=None,
                  known_count: int = RMAX_KNOWN_COUNT):
         super().__init__(env, gamma=gamma, seed=seed, reward_max=reward_max)
         self.known_count = int(known_count)

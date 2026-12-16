@@ -9,9 +9,10 @@ from unittest.mock import patch
 import gradio as gr
 import numpy as np
 
-from bayesian_dp import DEFAULT_ZERO_REWARD_PROBABILITY, StrensBayesianDP
-from callbacks import (
+from algorithms.bayesian_dp import DEFAULT_ZERO_REWARD_PROBABILITY, StrensBayesianDP
+from ui.callbacks import (
     ChartSettings,
+    ModelConfig,
     run_rollout,
     run_training,
     set_chart_interval,
@@ -20,18 +21,25 @@ from callbacks import (
     set_reward_chart_visibility,
     set_trajectory_chart_visibility,
     stop_training,
+    update_episode_timeout_default,
 )
-from environment import DeardenMazeEnv
-from factored_mdp import (
+from environments.dearden_maze import DeardenMazeEnv
+from algorithms.factored_mdp import (
     BayesianNonparametricFactoredMDP,
     _multiply_transition_factor_weights,
     _normalize_transition_probabilities,
     _dm_log_likelihood,
 )
-from grouped_reward_model import _normal_log_likelihood
-from rendering import render_sampled_reward_histogram
-from state_space import IntegerVectorSpace
-from training import _advance_training_step, _noisy_greedy_action, init_session
+from algorithms.grouped_reward_model import _normal_log_likelihood
+from visualization.rendering import render_sampled_reward_histogram
+from environments.state_space import IntegerVectorSpace
+from training.loop import _advance_training_step, _noisy_greedy_action
+from training.session import (
+    DEFAULT_POSTERIOR_SAMPLES,
+    DEFAULT_RESAMPLING_THRESHOLD,
+    RESAMPLING_FIXED_INTERVAL,
+    init_session,
+)
 
 
 class NoisyGreedyActionTests(unittest.TestCase):
@@ -73,8 +81,287 @@ class TabularSessionTests(unittest.TestCase):
 
 
 class ParameterVisibilityTests(unittest.TestCase):
+    def test_any_successor_checkbox_matches_training_and_evaluation(self):
+        from ui import layout as app
+
+        dependency = next(
+            dependency for dependency in app.demo.config["dependencies"]
+            if (app.river_any_successor_checkbox._id, "input") in dependency["targets"]
+        )
+        event = app.demo.fns[dependency["id"]]
+        for any_successor in (True, False):
+            with self.subTest(any_successor=any_successor):
+                settings = ChartSettings()
+                inputs = [
+                    settings if control is app.chart_settings_state else control.value
+                    for control in event.inputs
+                ]
+                inputs[event.inputs.index(app.river_n_states_slider)] = 5
+                inputs[event.inputs.index(app.river_any_successor_checkbox)] = any_successor
+                event.fn(*inputs)
+                self.assertEqual(settings.river_swim["neighbors_only"], not any_successor)
+                session = init_session(
+                    environment="riverswim", river_swim=settings.river_swim,
+                )
+                self.assertEqual(
+                    session["env"].successors[2][0],
+                    (0, 1, 2, 3, 4) if any_successor else (1, 2, 3),
+                )
+                values = {
+                    name: settings if control is app.chart_settings_state else control.value
+                    for name, control in app.paper_controls.items()
+                }
+                evaluation, report = app._reset_paper_evaluation(
+                    *(values[name] for name in app.paper_controls)
+                )
+                self.assertEqual(
+                    evaluation["config"]["river_swim"]["neighbors_only"], not any_successor,
+                )
+                custom = next(line for line in report.splitlines() if line.startswith("| Custom |"))
+                self.assertEqual("neighbour-only successors=on" in custom, not any_successor)
+
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
+    def test_reset_all_restores_hidden_controls_and_recreates_runs(self, _render_charts):
+        from gradio.state_holder import SessionState
+        from ui import layout as app
+
+        root = next(
+            dependency for dependency in app.demo.config["dependencies"]
+            if (app.reset_all_btn._id, "click") in dependency["targets"]
+            and dependency["outputs"]
+        )
+        state = SessionState(app.demo)
+        changed_settings = ChartSettings(
+            reward=False, movement=True, interval=99, expected=False, trajectory=False,
+            environment="dearden", river_swim={"n_states": 3},
+        )
+        state[app.chart_settings_state._id] = changed_settings
+        state[app.session_state._id] = {"total_steps": 123}
+        state[app.paper_evaluation_state._id] = {"phase_steps": 456}
+        for control in (
+            app.episode_timeout_override_state,
+            app.standard_reward_prior_std_state,
+            app.standard_paper_run_count_state,
+        ):
+            state[control._id] = 7
+
+        async def reset():
+            dependency = root
+            values = {}
+            first_updates = None
+            while dependency is not None:
+                event = app.demo.fns[dependency["id"]]
+                response = await app.demo.process_api(
+                    event,
+                    [None if control.stateful else values[control] for control in event.inputs],
+                    state=state,
+                )
+                updates = dict(zip(event.outputs, response["data"], strict=True))
+                if first_updates is None:
+                    first_updates = updates
+                    self.assertIsNone(state[app.session_state._id])
+                    self.assertIsNone(state[app.paper_evaluation_state._id])
+                for control, update in updates.items():
+                    if not control.stateful:
+                        if isinstance(update, dict) and update.get("__type__") == "update":
+                            if "value" in update:
+                                values[control] = update["value"]
+                        else:
+                            values[control] = update
+                dependency = next((
+                    child for child in app.demo.config["dependencies"]
+                    if child["trigger_after"] == dependency["id"] and child["outputs"]
+                ), None)
+            return first_updates
+
+        updates = asyncio.run(reset())
+        settings = state[app.chart_settings_state._id]
+        self.assertIsNot(settings, changed_settings)
+        self.assertEqual(settings.environment, "riverswim")
+        self.assertEqual(settings.river_swim["n_states"], 20)
+        self.assertEqual((settings.reward, settings.movement, settings.interval), (True, False, 10))
+        for control in (
+            app.episode_timeout_override_state,
+            app.standard_reward_prior_std_state,
+            app.standard_paper_run_count_state,
+        ):
+            self.assertIsNone(state[control._id])
+        self.assertEqual(updates[app.posterior_samples_input]["value"], 1)
+        self.assertFalse(updates[app.posterior_samples_input]["visible"])
+        self.assertEqual(updates[app.resampling_threshold_input]["value"], 10)
+        self.assertEqual(updates[app.pooled_local_concentration_input]["value"], 1.0)
+        self.assertEqual(updates[app.algorithm_dropdown]["choices"], [["PSRL", "psrl"]])
+        self.assertTrue(updates[app.neighbors_only_checkbox]["interactive"])
+        session = state[app.session_state._id]
+        self.assertEqual(session["total_steps"], 0)
+        self.assertEqual(session["env"].n_states, 20)
+        self.assertTrue(session["agent"].proper_reward_prior)
+        self.assertEqual(
+            state[app.paper_evaluation_state._id]["config"]["models"],
+            ("tabular", "boss_tabular", "rmax", "double_q"),
+        )
+        settings.river_swim["n_states"] = 3
+        settings.interval = 99
+        asyncio.run(reset())
+        self.assertEqual(state[app.chart_settings_state._id].river_swim["n_states"], 20)
+        self.assertEqual(state[app.chart_settings_state._id].interval, 10)
+
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
+    def test_replication_button_restores_paper_settings(self, _render_charts):
+        from gradio.state_holder import SessionState
+        from ui import layout as app
+        from ui.callbacks import reset_agent
+
+        event = next(
+            event for event in app.demo.fns.values()
+            if event.fn == app._replicate_strens_settings
+        )
+        settings = ChartSettings(
+            reward=False, movement=False, expected=False, trajectory=False,
+            environment="riverswim", river_swim={"n_states": 5},
+        )
+        state = SessionState(app.demo)
+        state[app.chart_settings_state._id] = settings
+        state[app.episode_timeout_override_state._id] = 12
+        state[app.standard_reward_prior_std_state._id] = 0.03
+        state[app.standard_paper_run_count_state._id] = 7
+        response = asyncio.run(app.demo.process_api(
+            event, [None, 5, 0.3, 0.01, 2.0, "Episodic", False], state=state,
+        ))
+        updates = dict(zip(event.outputs, response["data"], strict=True))
+
+        def value(control):
+            update = updates.get(control, control.value)
+            return update.get("value", control.value) if isinstance(update, dict) else update
+
+        config = ModelConfig(**{
+            name: value(control) for name, control in app.model_controls.items()
+        })
+        session = reset_agent(config, settings)[0]
+        self.assertEqual(settings.environment, "dearden")
+        self.assertFalse(session["env"].big_maze)
+        self.assertFalse(session["env"].stochastic_reward)
+        self.assertTrue(session["env"].neighbors_only)
+        self.assertFalse(session["env"].include_wall_states)
+        self.assertEqual(session["algorithm"], "psrl")
+        self.assertEqual(session["posterior_model"], "tabular")
+        self.assertFalse(session["agent"].proper_reward_prior)
+        self.assertEqual(session["gamma"], 0.99)
+        self.assertEqual(session["posterior_samples"], 1)
+        self.assertEqual(session["resampling_strategy"], RESAMPLING_FIXED_INTERVAL)
+        self.assertEqual(session["steps_since_hypothesis"], 24)
+        self.assertEqual(session["episode_step_limit"], 0)
+        self.assertTrue(updates[app.neighbors_only_checkbox]["interactive"])
+        for control in (
+            app.episode_timeout_override_state,
+            app.standard_reward_prior_std_state,
+            app.standard_paper_run_count_state,
+        ):
+            self.assertIsNone(state[control._id])
+        evaluation, report = app._reset_paper_evaluation(*(
+            settings if control is app.chart_settings_state else value(control)
+            for control in app.paper_inputs
+        ))
+        self.assertEqual(evaluation["run_count"], 16)
+        self.assertEqual(evaluation["config"]["reward_prior_std"], 0.1)
+        self.assertEqual(evaluation["config"]["transition_concentration"], 1.0)
+        self.assertEqual(evaluation["config"]["zero_reward_probability"], 0.0)
+
+    def test_algorithm_groups_offer_all_evaluation_methods(self):
+        from ui import layout as app
+
+        select = next(
+            event for event in app.demo.fns.values()
+            if event.inputs == [app.algorithm_family_dropdown]
+        )
+        self.assertEqual(select.outputs, [app.algorithm_dropdown])
+        for family, methods in (
+            ("psrl", {"psrl"}),
+            ("non_bayesian", {"ucbvi", "rmax"}),
+            ("model_free", {"qlearning", "double_q", "delayed_q"}),
+        ):
+            with self.subTest(family=family):
+                update = select.fn(family)
+                self.assertEqual({value for _, value in update["choices"]}, methods)
+                self.assertIn(update["value"], methods)
+                self.assertEqual(update["visible"], family != "psrl")
+
+    def test_model_free_selection_hides_posterior_diagnostics(self):
+        from ui import layout as app
+
+        event = next(
+            event for event in app.demo.fns.values()
+            if event.fn == app._algorithm_display_updates
+        )
+        for algorithm in ("qlearning", "double_q", "delayed_q"):
+            with self.subTest(algorithm=algorithm):
+                updates = dict(zip(event.outputs, event.fn(algorithm, True, True), strict=True))
+                for control in (
+                    app.show_reward_distribution_checkbox,
+                    app.show_movement_heatmap_checkbox,
+                    app.reward_distribution_out,
+                    app.movement_heatmap_out,
+                ):
+                    self.assertFalse(updates[control]["visible"])
+                self.assertIn("Learned Values", updates[app.expected_return_title]["value"])
+                self.assertIn("Policy rollout", updates[app.rollout_btn]["value"])
+                psrl = dict(zip(event.outputs, event.fn("psrl", True, False), strict=True))
+                self.assertTrue(psrl[app.show_reward_distribution_checkbox]["visible"])
+
+    def test_numeric_swim_probability_clips_and_applies_only_on_commit(self):
+        from gradio.state_holder import SessionState
+        from ui import layout as app
+        from ui.callbacks import set_environment
+
+        dependencies = app.demo.config["dependencies"]
+        for control in app.demo.blocks.values():
+            if isinstance(control, gr.Number):
+                for event_name in ("input", "change"):
+                    self.assertFalse(any(
+                        (control._id, event_name) in dependency["targets"]
+                        for dependency in dependencies
+                    ))
+        for event_name in ("blur", "submit"):
+            commit = next(
+                dependency for dependency in dependencies
+                if (app.river_p_right_input._id, event_name) in dependency["targets"]
+            )
+            apply = next(
+                dependency for dependency in dependencies
+                if dependency["trigger_after"] == commit["id"]
+            )
+            self.assertIs(app.demo.fns[apply["id"]].fn, set_environment)
+            for entered, expected in ((0, 0.05), (1.2, 0.95), (0.375, 0.375)):
+                with self.subTest(event=event_name, entered=entered):
+                    state = SessionState(app.demo)
+                    settings = ChartSettings()
+                    state[app.chart_settings_state._id] = settings
+                    response = asyncio.run(app.demo.process_api(
+                        app.demo.fns[commit["id"]], [entered], state=state,
+                    ))
+                    self.assertEqual(response["data"], [expected])
+                    event = app.demo.fns[apply["id"]]
+                    inputs = [
+                        None if control.stateful else
+                        expected if control is app.river_p_right_input else control.value
+                        for control in event.inputs
+                    ]
+                    asyncio.run(app.demo.process_api(event, inputs, state=state))
+                    self.assertEqual(settings.river_swim["p_right"], expected)
+                    self.assertEqual(settings.river_swim["reward_left"], 0.005)
+                    self.assertEqual(settings.river_swim["reward_right"], 1.0)
+        with patch("ui.numeric.gr.Warning") as warning:
+            response = asyncio.run(app.demo.process_api(
+                app.demo.fns[commit["id"]], [None],
+            ))
+        self.assertEqual(response["data"], [app.river_p_right_input.value])
+        warning.assert_called_once()
+        self.assertEqual(app.gamma_slider.get_block_name(), "slider")
+        self.assertEqual(app.gamma_slider.preprocess(1.2), app.gamma_slider.maximum)
+        self.assertEqual(app.gamma_slider.preprocess(-1), app.gamma_slider.minimum)
+
     def test_reward_distribution_control_toggles_histogram(self):
-        import app
+        from ui import layout as app
 
         self.assertEqual(app.show_reward_distribution_checkbox.label, "Show reward distribution")
         self.assertTrue(app.reward_distribution_out.visible)
@@ -89,27 +376,67 @@ class ParameterVisibilityTests(unittest.TestCase):
         self.assertTrue(update(True, settings, None)["visible"])
         self.assertFalse(update(False, settings, None)["visible"])
 
-    def test_big_maze_control_updates_and_saves_standard_parameters(self):
-        import app
-        from callbacks import select_big_maze
+    def test_environment_discount_defaults_reach_evaluation(self):
+        from ui import layout as app
+
+        dependency = next(
+            dependency for dependency in app.demo.config["dependencies"]
+            if (app.environment_dropdown._id, "input") in dependency["targets"]
+        )
+        event = app.demo.fns[dependency["id"]]
+        self.assertEqual(event.outputs, [app.gamma_slider])
+        for environment, big_maze, expected in (
+            ("dearden", False, 0.99),
+            ("dearden", True, 0.995),
+            ("riverswim", False, 0.99),
+            ("riverswim", True, 0.99),
+        ):
+            with self.subTest(environment=environment, big_maze=big_maze):
+                gamma = event.fn(environment, big_maze)
+                self.assertEqual(gamma, expected)
+                values = {name: control.value for name, control in app.paper_controls.items()}
+                values.update(
+                    gamma=gamma, big_maze=big_maze,
+                    chart_settings=ChartSettings(
+                        environment=environment, river_swim={"n_states": 4},
+                    ),
+                )
+                evaluation, _ = app._reset_paper_evaluation(
+                    *(values[name] for name in app.paper_controls)
+                )
+                self.assertEqual(evaluation["config"]["gamma"], expected)
+                values["gamma"] = 0.975
+                evaluation, _ = app._reset_paper_evaluation(
+                    *(values[name] for name in app.paper_controls)
+                )
+                self.assertEqual(evaluation["config"]["gamma"], 0.975)
+        parameter_event = next(
+            event for event in app.demo.fns.values()
+            if event.inputs == app.environment_inputs
+            and event.outputs == app.environment_outputs
+        )
+        self.assertNotIn(app.gamma_slider, parameter_event.outputs)
+
+    def test_big_maze_control_updates_default_and_saves_reward_scale(self):
+        from ui import layout as app
+        from ui.callbacks import select_big_maze
 
         event = next(
             event for event in app.demo.fns.values()
-            if event.fn == select_big_maze
+            if getattr(event.fn, "callback", None) == select_big_maze
         )
         self.assertEqual(
-            event.inputs[-3:],
-            [app.standard_gamma_state, app.standard_reward_prior_std_state, app.chart_settings_state],
+            event.inputs[-2:],
+            [app.standard_reward_prior_std_state, app.chart_settings_state],
         )
         self.assertEqual(
-            event.outputs[-5:],
-            [app.gamma_slider, app.standard_gamma_state,
-             app.reward_prior_std_input, app.standard_reward_prior_std_state,
+            event.outputs[-4:],
+            [app.gamma_slider, app.reward_prior_std_input, app.standard_reward_prior_std_state,
              app.stochastic_reward_checkbox],
         )
 
     def test_learning_curve_title_follows_maze_size(self):
-        import app
+        from ui import layout as app
 
         self.assertEqual(app.learning_curve_title.value, "### Returns & Reward per 48 Steps")
         self.assertEqual(app.learning_curve_out.label, "Returns & Reward per 48 Steps")
@@ -125,7 +452,7 @@ class ParameterVisibilityTests(unittest.TestCase):
             self.assertNotIn("value", image)
 
     def test_big_maze_defaults_to_four_runs_and_restores_standard_count(self):
-        import app
+        from ui import layout as app
 
         self.assertEqual(app.paper_run_count_slider.value, 16)
         update = next(
@@ -145,7 +472,7 @@ class ParameterVisibilityTests(unittest.TestCase):
             self.assertIsNone(saved)
 
     def test_big_maze_run_count_event_preserves_user_selection(self):
-        import app
+        from ui import layout as app
         from gradio.state_holder import SessionState
 
         state = SessionState(app.demo)
@@ -163,7 +490,7 @@ class ParameterVisibilityTests(unittest.TestCase):
         asyncio.run(change_maze())
 
     def test_controls_follow_selected_models(self):
-        import app
+        from ui import layout as app
 
         pooled_controls = [
             app.pooled_shared_concentration_input,
@@ -190,6 +517,39 @@ class ParameterVisibilityTests(unittest.TestCase):
         )
         self.assertFalse(kappa_update(False)["visible"])
         self.assertTrue(kappa_update(True)["visible"])
+
+
+class BaselineTrainingUITests(unittest.TestCase):
+    def test_baselines_reset_train_and_roll_out_without_bayesian_status(self):
+        from algorithms.modelfree import MODEL_FREE_AGENTS
+        from ui.callbacks import reset_agent
+
+        for algorithm, agent_type in MODEL_FREE_AGENTS.items():
+            with self.subTest(algorithm=algorithm):
+                settings = ChartSettings(
+                    reward=False, movement=False, expected=False, trajectory=False,
+                    environment="riverswim", river_swim={"n_states": 4},
+                )
+                config = ModelConfig(
+                    0.9, "tabular", 0, True, False, 0.1, 0.0, 20,
+                    algorithm=algorithm,
+                )
+                session, _, _, status, *_ = reset_agent(config, settings)
+                self.assertIsInstance(session["agent"], agent_type)
+                self.assertNotIn("posterior", status)
+                self.assertNotIn("reward prior", status)
+                training = run_training(config, session, settings)
+                try:
+                    trained = next(training)[0]
+                finally:
+                    training.close()
+                self.assertIs(trained, session)
+                self.assertEqual(trained["total_steps"], 20)
+                self.assertEqual(int(trained["agent"].r_counts.sum()), 20)
+                counts = trained["agent"].r_counts.copy()
+                rollout = list(run_rollout(config, trained, settings))
+                self.assertTrue(rollout[-1][3].startswith("Policy rollout "))
+                np.testing.assert_array_equal(trained["agent"].r_counts, counts)
 
 
 class RewardHypothesisTests(unittest.TestCase):
@@ -331,7 +691,7 @@ class RewardHypothesisTests(unittest.TestCase):
 
 class ChartUpdateTests(unittest.TestCase):
     def test_control_defaults_and_gradio_wiring(self):
-        import app
+        from ui import layout as app
 
         self.assertEqual(app.chart_interval_input.value, 10)
         settings = copy.deepcopy(app.chart_settings_state.value)
@@ -354,6 +714,27 @@ class ChartUpdateTests(unittest.TestCase):
             ]),
         ):
             self.assertTrue(any(event.fn == callback and event.inputs == inputs for event in app.demo.fns.values()))
+        timeout_default_event = next(
+            event for event in app.demo.fns.values()
+            if event.fn == update_episode_timeout_default
+        )
+        self.assertEqual(
+            timeout_default_event.inputs,
+            [
+                app.environment_dropdown,
+                app.river_n_states_slider,
+                app.river_mode_radio,
+                app.episode_timeout_override_state,
+            ],
+        )
+        self.assertEqual(timeout_default_event.outputs, [app.episode_timeout_slider])
+        self.assertFalse(app.episode_timeout_slider.visible)
+        self.assertEqual(app.episode_timeout_slider.step, 1)
+        self.assertTrue(any(
+            event.inputs == [app.episode_timeout_slider]
+            and event.outputs == [app.episode_timeout_override_state]
+            for event in app.demo.fns.values()
+        ))
 
     def test_interval_changes_during_training_and_performance_updates_each_episode(self):
         session = init_session(episode_step_limit=1)
@@ -364,13 +745,13 @@ class ChartUpdateTests(unittest.TestCase):
         performance = np.zeros((2, 2, 3), dtype=np.uint8)
         with patch.object(agent, "solve_dp", return_value=(values, q_values)), \
                 patch.object(agent, "posterior_mean_mdp") as posterior, \
-                patch("callbacks.render_observed_movement_heatmaps") as movement, \
-                patch("callbacks.render_sampled_reward_histogram") as histogram, \
-                patch("callbacks._render_learning_curve", return_value=performance) as fast_curve, \
-                patch("rendering._render_learning_curve", return_value=performance) as refresh_curve:
+                patch("ui.callbacks.render_observed_movement_heatmaps") as movement, \
+                patch("ui.callbacks.render_sampled_reward_histogram") as histogram, \
+                patch("ui.callbacks._render_learning_curve", return_value=performance) as fast_curve, \
+                patch("visualization.rendering._render_learning_curve", return_value=performance) as refresh_curve:
             stream = run_training(
-                0.99, "tabular", 0, True, False, 0.1,
-                DEFAULT_ZERO_REWARD_PROBABILITY, 1, session, chart_settings=settings,
+                ModelConfig(0.99, "tabular", 0, True, False, 0.1, DEFAULT_ZERO_REWARD_PROBABILITY, 1),
+                session, chart_settings=settings,
             )
             first = next(stream)
             second = next(stream)
@@ -400,12 +781,12 @@ class ChartUpdateTests(unittest.TestCase):
             current["episode_lengths"].append(1)
             return {"episode_complete": True, "completion_reason": "timeout", "episode_steps": 1}
 
-        with patch("callbacks._advance_training_step", side_effect=finish_episode), \
-                patch("callbacks._render_learning_curve", return_value=performance), \
-                patch("callbacks._render_current_charts", return_value=(None, None, performance)) as charts:
+        with patch("ui.callbacks._advance_training_step", side_effect=finish_episode), \
+                patch("ui.callbacks._render_learning_curve", return_value=performance), \
+                patch("ui.callbacks._render_current_charts", return_value=(None, None, performance)) as charts:
             stream = run_training(
-                0.99, "tabular", 0, True, False, 0.1,
-                DEFAULT_ZERO_REWARD_PROBABILITY, 1, session, chart_settings=settings,
+                ModelConfig(0.99, "tabular", 0, True, False, 0.1, DEFAULT_ZERO_REWARD_PROBABILITY, 1),
+                session, chart_settings=settings,
             )
             for _ in range(9):
                 self.assertIs(next(stream)[4], performance)
@@ -415,7 +796,7 @@ class ChartUpdateTests(unittest.TestCase):
         charts.assert_called_once()
 
     def test_gradio_events_mutate_the_shared_session_settings(self):
-        import app
+        from ui import layout as app
         from gradio.state_holder import SessionState
 
         state = SessionState(app.demo)
@@ -434,18 +815,23 @@ class ChartUpdateTests(unittest.TestCase):
         self.assertEqual(settings.interval, 3)
 
     def test_gradio_interval_change_affects_active_training_generator(self):
-        import app
+        from ui import layout as app
         from gradio.state_holder import SessionState
 
         state = SessionState(app.demo)
         session = init_session(episode_step_limit=1)
         session["training_sampled_rewards"] = np.zeros_like(session["agent"].r_counts)
         state[app.session_state._id] = session
-        event = next(event for event in app.demo.fns.values() if event.fn == run_training)
+        event = next(
+            event for event in app.demo.fns.values()
+            if getattr(event.fn, "callback", None) == run_training
+        )
         interval_event = next(event for event in app.demo.fns.values() if event.fn == set_chart_interval)
         inputs = [
-            0.99, "tabular", 0, True, False, 0.1, 0.0, 1, None,
-            1.0, 1.0, 1.0, False, 0.01, False, "psrl", 1.0, False, None,
+            0.99, "tabular", 0, True, False, 0.1, 0.0, 1,
+            1.0, 1.0, 1.0, False, 0.01, False, "psrl", 1.0, False,
+            DEFAULT_POSTERIOR_SAMPLES, RESAMPLING_FIXED_INTERVAL,
+            DEFAULT_RESAMPLING_THRESHOLD, None, None,
         ]
 
         def finish_episode(current):
@@ -461,15 +847,15 @@ class ChartUpdateTests(unittest.TestCase):
             second = await app.demo.process_api(event, inputs, state=state, iterator=first["iterator"])
             await second["iterator"].aclose()
 
-        with patch("callbacks._advance_training_step", side_effect=finish_episode), \
-                patch("callbacks._render_learning_curve", return_value=None), \
-                patch("callbacks._render_current_charts", return_value=(None, None, None)) as charts, \
-                patch("callbacks.render_observed_movement_heatmaps", return_value=None):
+        with patch("ui.callbacks._advance_training_step", side_effect=finish_episode), \
+                patch("ui.callbacks._render_learning_curve", return_value=None), \
+                patch("ui.callbacks._render_current_charts", return_value=(None, None, None)) as charts, \
+                patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None):
             asyncio.run(change_while_running())
         charts.assert_called_once()
 
     def test_gradio_heatmap_visibility_events_update_layouts(self):
-        import app
+        from ui import layout as app
         from gradio.state_holder import SessionState
 
         state = SessionState(app.demo)
@@ -483,7 +869,7 @@ class ChartUpdateTests(unittest.TestCase):
             self.assertFalse(hidden["data"][0]["visible"])
             self.assertTrue(shown["data"][0]["visible"])
 
-        with patch("callbacks._render_current_charts", return_value=(None, None, None)) as charts:
+        with patch("ui.callbacks._render_current_charts", return_value=(None, None, None)) as charts:
             asyncio.run(toggle(set_expected_chart_visibility))
             asyncio.run(toggle(set_trajectory_chart_visibility))
         self.assertTrue(settings.expected and settings.trajectory)
@@ -499,11 +885,11 @@ class ChartUpdateTests(unittest.TestCase):
         with patch.object(agent, "sample_mdp", return_value=(None, rewards)), \
                 patch.object(agent, "solve_dp", return_value=(values, q_values)), \
                 patch.object(agent, "posterior_mean_mdp") as posterior, \
-                patch("callbacks.render_sampled_reward_histogram") as histogram, \
-                patch("callbacks.render_observed_movement_heatmaps") as movement:
+                patch("ui.callbacks.render_sampled_reward_histogram") as histogram, \
+                patch("ui.callbacks.render_observed_movement_heatmaps") as movement:
             outputs = list(run_rollout(
-                0.99, "tabular", 0, True, False, 0.1,
-                DEFAULT_ZERO_REWARD_PROBABILITY, 1, session, chart_settings=settings,
+                ModelConfig(0.99, "tabular", 0, True, False, 0.1, DEFAULT_ZERO_REWARD_PROBABILITY, 1),
+                session, chart_settings=settings,
             ))
         self.assertEqual(outputs[0][-1], gr.skip())
         self.assertEqual(outputs[-1][5], gr.skip())
@@ -518,9 +904,9 @@ class ChartUpdateTests(unittest.TestCase):
         rewards = np.full_like(session["agent"].r_counts, 2.0)
         session["reward_hypothesis_rewards"] = rewards
         image = np.zeros((2, 2, 3), dtype=np.uint8)
-        with patch("callbacks.render_sampled_reward_histogram", return_value=image) as histogram, \
-                patch("callbacks.render_observed_movement_heatmaps", return_value=image) as movement, \
-                patch("callbacks._render_current_charts", return_value=(image, image, image)) as charts:
+        with patch("ui.callbacks.render_sampled_reward_histogram", return_value=image) as histogram, \
+                patch("ui.callbacks.render_observed_movement_heatmaps", return_value=image) as movement, \
+                patch("ui.callbacks._render_current_charts", return_value=(image, image, image)) as charts:
             self.assertIs(set_reward_chart_visibility(True, settings, session)["value"], image)
             self.assertIs(set_movement_chart_visibility(True, settings, session)["value"], image)
             self.assertIs(set_expected_chart_visibility(True, settings, session, 0)[1], image)
@@ -577,22 +963,15 @@ class RewardHypothesisReportTests(unittest.TestCase):
         q_table = np.zeros((agent.env.n_states, agent.env.act_dim))
         rewards = [np.full_like(agent.r_counts, i) for i in range(6)]
         images = [np.full((2, 2, 3), i, dtype=np.uint8) for i in (1, 2)]
-        with patch("training.HYPOTHESIS_RESAMPLE_INTERVAL", 1), \
+        with patch("training.loop.HYPOTHESIS_RESAMPLE_INTERVAL", 1), \
                 patch.object(env, "step", return_value=(env.pos, 0.0, False)), \
                 patch.object(agent, "sample_mdp", side_effect=[(None, r) for r in rewards]) as sample, \
                 patch.object(agent, "solve_dp", return_value=(value_table, q_table)), \
-                patch("callbacks.render_sampled_reward_histogram", side_effect=images) as histogram, \
-                patch("callbacks._render_current_charts", return_value=(None, None, None)), \
-                patch("callbacks.render_observed_movement_heatmaps", return_value=None):
+                patch("ui.callbacks.render_sampled_reward_histogram", side_effect=images) as histogram, \
+                patch("ui.callbacks._render_current_charts", return_value=(None, None, None)), \
+                patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None):
             stream = run_training(
-                0.99,
-                "tabular",
-                0,
-                True,
-                False,
-                0.1,
-                DEFAULT_ZERO_REWARD_PROBABILITY,
-                3,
+                ModelConfig(0.99, "tabular", 0, True, False, 0.1, DEFAULT_ZERO_REWARD_PROBABILITY, 3),
                 session,
             )
             first = next(stream)
@@ -618,14 +997,14 @@ class RewardHypothesisReportTests(unittest.TestCase):
         with patch.object(env, "step", return_value=(env.pos, 0.0, False)), \
                 patch.object(agent, "sample_mdp", return_value=(None, rewards)) as sample, \
                 patch.object(agent, "solve_dp", return_value=(values, q_values)), \
-                patch("callbacks.render_sampled_reward_histogram", return_value=training_image) as histogram, \
-                patch("callbacks._render_current_charts", return_value=(None, None, None)), \
-                patch("callbacks.render_observed_movement_heatmaps", return_value=None):
+                patch("ui.callbacks.render_sampled_reward_histogram", return_value=training_image) as histogram, \
+                patch("ui.callbacks._render_current_charts", return_value=(None, None, None)), \
+                patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None):
             _advance_training_step(session)
             session["reward_hypothesis_histogram"] = np.zeros_like(training_image)
             stream = run_training(
-                0.99, "tabular", 0, True, False, 0.1,
-                DEFAULT_ZERO_REWARD_PROBABILITY, 2, session,
+                ModelConfig(0.99, "tabular", 0, True, False, 0.1, DEFAULT_ZERO_REWARD_PROBABILITY, 2),
+                session,
             )
             output = next(stream)
             stream.close()
@@ -643,11 +1022,11 @@ class RewardHypothesisReportTests(unittest.TestCase):
                 values = np.zeros(agent.env.n_states)
                 q_values = np.zeros((agent.env.n_states, agent.env.act_dim))
                 with patch.object(agent, "solve_dp", return_value=(values, q_values)), \
-                        patch("callbacks._render_current_charts", return_value=(None, None, None)), \
-                        patch("callbacks.render_observed_movement_heatmaps", return_value=None):
+                        patch("ui.callbacks._render_current_charts", return_value=(None, None, None)), \
+                        patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None):
                     stream = run_training(
-                        0.99, model, 0, True, False, 0.1,
-                        DEFAULT_ZERO_REWARD_PROBABILITY, 1, session,
+                        ModelConfig(0.99, model, 0, True, False, 0.1, DEFAULT_ZERO_REWARD_PROBABILITY, 1),
+                        session,
                     )
                     output = next(stream)
                     stream.close()
@@ -660,8 +1039,8 @@ class RewardHypothesisReportTests(unittest.TestCase):
         session = init_session(episode_step_limit=1)
         session["reward_hypothesis_histogram"] = np.zeros((2, 2, 3), dtype=np.uint8)
         stream = run_training(
-            0.9, "tabular", 0, True, False, 0.1,
-            DEFAULT_ZERO_REWARD_PROBABILITY, 1, session,
+            ModelConfig(0.9, "tabular", 0, True, False, 0.1, DEFAULT_ZERO_REWARD_PROBABILITY, 1),
+            session,
         )
         output = next(stream)
         stream.close()
@@ -679,21 +1058,14 @@ class RewardHypothesisReportTests(unittest.TestCase):
             agent.env.n_states, agent.env.act_dim
         )
         with patch.object(agent, "solve_dp", return_value=(value_table, q_table)), \
-                patch("callbacks._render_current_charts", return_value=(None, None, None)), \
-                patch("callbacks.render_observed_movement_heatmaps", return_value=None), \
-                patch("callbacks.HYPOTHESIS_RESAMPLE_INTERVAL", 1), \
+                patch("ui.callbacks._render_current_charts", return_value=(None, None, None)), \
+                patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None), \
+                patch("training.loop.HYPOTHESIS_RESAMPLE_INTERVAL", 1), \
                 patch.object(agent, "sample_mdp", side_effect=[(None, rewards), (None, rewards + 1)]) as sample, \
-                patch("callbacks.render_sampled_reward_histogram", wraps=render_sampled_reward_histogram) as histogram, \
+                patch("ui.callbacks.render_sampled_reward_histogram", wraps=render_sampled_reward_histogram) as histogram, \
                 patch.object(DeardenMazeEnv, "step", autospec=True, side_effect=DeardenMazeEnv.step) as step:
             stream = run_rollout(
-                0.99,
-                "tabular",
-                0,
-                True,
-                False,
-                0.1,
-                DEFAULT_ZERO_REWARD_PROBABILITY,
-                2,
+                ModelConfig(0.99, "tabular", 0, True, False, 0.1, DEFAULT_ZERO_REWARD_PROBABILITY, 2),
                 session,
             )
             first = next(stream)
@@ -720,12 +1092,12 @@ class RewardHypothesisReportTests(unittest.TestCase):
         values = np.zeros(agent.env.n_states)
         q_values = np.zeros((agent.env.n_states, agent.env.act_dim))
         with patch.object(agent, "solve_dp", return_value=(values, q_values)), \
-                patch("callbacks._render_current_charts", return_value=(None, None, None)), \
-                patch("callbacks.render_observed_movement_heatmaps", return_value=None), \
-                patch("callbacks.DeardenMazeEnv", wraps=DeardenMazeEnv) as create_env:
+                patch("ui.callbacks._render_current_charts", return_value=(None, None, None)), \
+                patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None), \
+                patch("training.loop.DeardenMazeEnv", wraps=DeardenMazeEnv) as create_env:
             outputs = list(run_rollout(
-                0.99, "tabular", 0, True, False, 0.1, 0.0, 1, session,
-                big_maze=True,
+                ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 1, big_maze=True),
+                session,
             ))
         self.assertTrue(create_env.call_args.kwargs["big_maze"])
         self.assertIn("timed out", outputs[-1][3])
@@ -735,15 +1107,15 @@ class RewardHypothesisReportTests(unittest.TestCase):
         agent = session["agent"]
         values = np.zeros(agent.env.n_states)
         q_values = np.zeros((agent.env.n_states, agent.env.act_dim))
-        with patch("callbacks.HYPOTHESIS_RESAMPLE_INTERVAL", 1), \
+        with patch("training.loop.HYPOTHESIS_RESAMPLE_INTERVAL", 1), \
                 patch.object(DeardenMazeEnv, "step", return_value=(agent.env.pos, 0.0, False)), \
                 patch.object(agent, "sample_mdp", return_value=(None, np.zeros_like(agent.r_counts))) as sample, \
                 patch.object(agent, "solve_dp", return_value=(values, q_values)), \
-                patch("callbacks._render_current_charts", return_value=(None, None, None)), \
-                patch("callbacks.render_observed_movement_heatmaps", return_value=None):
+                patch("ui.callbacks._render_current_charts", return_value=(None, None, None)), \
+                patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None):
             outputs = list(run_rollout(
-                0.99, "tabular", 0, True, False, 0.1, 0.0, 4, session,
-                big_maze=True,
+                ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 4, big_maze=True),
+                session,
             ))
         self.assertEqual(sample.call_count, 2)
         self.assertIn("timed out after 4 moves", outputs[-1][3])
@@ -1226,7 +1598,6 @@ class VectorStateMazeTests(unittest.TestCase):
         start = env.start_state
         after_move = env._move(start, 1)
         agent.update_model(start, 1, after_move, 0.0)
-        self.assertIsNone(agent._posterior_mean_wall_probabilities)
         agent.update_model((0, 5, 0, 0, 0), 3, start, 1.0, goal_reached=True)
 
         probabilities, rewards = agent.sample_mdp(np.random.default_rng(4))
@@ -1236,16 +1607,6 @@ class VectorStateMazeTests(unittest.TestCase):
         self.assertEqual(agent.output_partition.shape, (env.state_space.n_dimensions,))
         np.testing.assert_allclose(np.sum(probabilities, axis=2), 1.0)
         self.assertTrue(np.all(np.isfinite(rewards)))
-        wall_probability = agent.posterior_mean_wall_transition_probability(
-            env.pos_to_idx((0, 5, 0, 0, 0)),
-            3,
-        )
-        self.assertTrue(0.0 <= wall_probability <= 1.0)
-        posterior_probabilities, _ = agent.posterior_mean_mdp()
-        expected_wall_probability = agent.wall_transition_probabilities(
-            posterior_probabilities
-        )[env.pos_to_idx((0, 5, 0, 0, 0)), 3]
-        self.assertAlmostEqual(wall_probability, expected_wall_probability)
         values, q_values = agent.solve_dp(
             probabilities,
             rewards,

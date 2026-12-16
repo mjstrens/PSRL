@@ -3,9 +3,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from callbacks import update_flag_state
-from training import _advance_training_step, init_session
-from ucbvi import UCBVIAgent
+from ui.callbacks import ModelConfig, update_flag_state
+from training.loop import _advance_training_step
+from training.session import init_session
+from algorithms.ucbvi import UCBVIAgent
 
 
 class UCBVITests(unittest.TestCase):
@@ -21,13 +22,13 @@ class UCBVITests(unittest.TestCase):
         p_model, _ = agent.posterior_mean_mdp()
         np.testing.assert_allclose(p_model.sum(axis=2), 1.0)
 
-    @patch("callbacks.render_observed_movement_heatmaps", return_value=None)
-    @patch("callbacks._render_current_charts", return_value=(None, None, None))
+    @patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None)
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
     def test_changing_algorithm_starts_a_fresh_session(self, _charts, _movement):
         session = init_session(0.9)
         result = update_flag_state(
-            0.9, "tabular", 0, True, False, 0.1, 0.0, 0, session,
-            algorithm="ucbvi",
+            ModelConfig(0.9, "tabular", 0, True, False, 0.1, 0.0, 0, algorithm="ucbvi"),
+            session,
         )
         self.assertIsNot(result[0], session)
         self.assertIsInstance(result[0]["agent"], UCBVIAgent)

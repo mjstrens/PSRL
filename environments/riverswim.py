@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from state_space import IntegerVectorSpace
+from environments.state_space import IntegerVectorSpace
 
 
 class RiverSwimEnv:
@@ -162,9 +162,6 @@ class RiverSwimEnv:
     @staticmethod
     def grid_state(state: tuple[int, ...]) -> tuple[int, int]:
         return (0, state[0])
-
-    def would_action_hit_wall(self, state: tuple[int, ...], action: int) -> bool:
-        return False
 
     def reset(self) -> tuple[int, ...]:
         self.pos = self.start_state

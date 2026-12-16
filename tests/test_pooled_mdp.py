@@ -4,18 +4,19 @@ from unittest.mock import patch
 
 import numpy as np
 
-from callbacks import select_big_maze, select_reward_prior, update_flag_state
-from bayesian_dp import StrensBayesianDP
-from environment import DeardenMazeEnv
-from pooled_mdp import PooledStrensBayesianDP
-from rendering import (
+from ui.callbacks import ModelConfig, select_big_maze, select_reward_prior, update_flag_state
+from algorithms.bayesian_dp import StrensBayesianDP
+from environments.dearden_maze import DeardenMazeEnv
+from algorithms.pooled_mdp import PooledStrensBayesianDP
+from visualization.rendering import (
     MOST_VISITED_FLAG_STATES,
     _exception_location_counts,
     render_exception_action_transition_heatmaps,
     render_observed_movement_heatmaps,
     render_pooled_action_transition_heatmaps,
 )
-from training import _advance_training_step, init_session
+from training.loop import _advance_training_step
+from training.session import init_session
 
 
 class PooledStrensBayesianDPTests(unittest.TestCase):
@@ -71,7 +72,7 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         rng, reference_rng = np.random.default_rng(19), np.random.default_rng(19)
 
         actual = agent.sample_mdp(rng)
-        with patch("pooled_mdp._assemble_sampled_transitions", side_effect=reference_assembly):
+        with patch("algorithms.pooled_mdp._assemble_sampled_transitions", side_effect=reference_assembly):
             expected = reference_agent.sample_mdp(reference_rng)
 
         np.testing.assert_allclose(actual[0], expected[0], rtol=1e-14, atol=1e-14)
@@ -114,7 +115,7 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
             return sample_shared(rng)
 
         with (
-            patch("training.HYPOTHESIS_RESAMPLE_INTERVAL", 1),
+            patch("training.loop.HYPOTHESIS_RESAMPLE_INTERVAL", 1),
             patch.object(agent, "reset_exception_assignments",
                          wraps=agent.reset_exception_assignments) as reset,
             patch.object(agent, "_update_exception_assignments",
@@ -338,10 +339,6 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         mean = agent.posterior_mean_mdp()[0]
 
         self.assertAlmostEqual(mean[index, 0, slot], 0.75)
-        self.assertAlmostEqual(
-            agent.posterior_mean_wall_transition_probability(index, 0),
-            float(np.sum(mean[index, 0] * agent.wall_effect_mask[index, 0])),
-        )
 
     def test_tabular_sampler_uses_configured_concentration(self):
         agent = StrensBayesianDP(DeardenMazeEnv(), transition_concentration=0.25)
@@ -552,8 +549,8 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
                 48,
             )
 
-    @patch("callbacks.render_observed_movement_heatmaps", return_value=None)
-    @patch("callbacks._render_current_charts", return_value=(None, None, None))
+    @patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None)
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
     def test_selecting_pooled_resets_an_existing_session(
         self,
         _render_charts,
@@ -562,61 +559,58 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         existing_session = init_session()
 
         updated_session, *_ = update_flag_state(
-            0.99,
-            "pooled",
-            0,
-            True,
-            False,
-            0.1,
-            0.0,
-            0,
+            ModelConfig(0.99, "pooled", 0, True, False, 0.1, 0.0, 0),
             existing_session,
         )
 
         self.assertIsInstance(updated_session["agent"], PooledStrensBayesianDP)
         self.assertEqual(updated_session["posterior_model"], "pooled")
 
-    @patch("callbacks.render_observed_movement_heatmaps", return_value=None)
-    @patch("callbacks._render_current_charts", return_value=(None, None, None))
+    @patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None)
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
     def test_changing_concentration_resets_existing_session(
         self, _render_charts, _render_movement
     ):
         existing_session = init_session(posterior_model="pooled")
 
         updated_session, *_ = update_flag_state(
-            0.99, "pooled", 0, True, False, 0.1, 0.0, 0,
-            existing_session, 1.0, 0.5, 0.25,
+            ModelConfig(0.99, "pooled", 0, True, False, 0.1, 0.0, 0, 1.0, 0.5, 0.25),
+            existing_session,
         )
 
         self.assertIsNot(updated_session, existing_session)
         self.assertEqual(updated_session["agent"].alpha_shared, 0.5)
         self.assertEqual(updated_session["agent"].alpha_specific, 0.25)
 
-    @patch("callbacks.render_observed_movement_heatmaps", return_value=None)
-    @patch("callbacks._render_current_charts", return_value=(None, None, None))
+    @patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None)
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
     def test_changing_proper_reward_prior_resets_existing_session(
         self, _render_charts, _render_movement
     ):
         existing_session = init_session(posterior_model="pooled")
 
         updated_session, *_ = update_flag_state(
-            0.99, "pooled", 0, True, False, 0.1, 0.0, 0,
-            existing_session, 1.0, 1.0, 1.0, True, 0.02,
+            ModelConfig(
+                0.99, "pooled", 0, True, False, 0.1, 0.0, 0, 1.0, 1.0, 1.0, True, 0.02
+            ),
+            existing_session,
         )
 
         self.assertIsNot(updated_session, existing_session)
         self.assertTrue(updated_session["agent"].proper_reward_prior)
         self.assertEqual(updated_session["agent"].reward_prior_kappa, 0.02)
 
-    @patch("callbacks.render_observed_movement_heatmaps", return_value=None)
-    @patch("callbacks._render_current_charts", return_value=(None, None, None))
+    @patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None)
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
     def test_selecting_proper_reward_prior_resets_both_controls(
         self, _render_charts, _render_movement
     ):
         existing_session = init_session(posterior_model="pooled")
         selected = select_reward_prior(
-            0.99, "pooled", 0, True, False, 0.1, 0.0, 0,
-            existing_session, 1.0, 1.0, 1.0, True, 0.2,
+            ModelConfig(
+                0.99, "pooled", 0, True, False, 0.1, 0.0, 0, 1.0, 1.0, 1.0, True, 0.2
+            ),
+            existing_session,
         )
         session = selected[0]
         self.assertEqual(selected[-2:], (0.01, 0.01))
@@ -625,82 +619,100 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         self.assertEqual(session["agent"].reward_prior_kappa, 0.01)
 
         edited, *_ = update_flag_state(
-            0.99, "pooled", 0, True, False, 0.03, 0.0, 0,
-            session, 1.0, 1.0, 1.0, True, 0.04,
+            ModelConfig(
+                0.99, "pooled", 0, True, False, 0.03, 0.0, 0, 1.0, 1.0, 1.0, True, 0.04
+            ),
+            session,
         )
         self.assertEqual(edited["agent"].reward_prior_std, 0.03)
         self.assertEqual(edited["agent"].reward_prior_kappa, 0.04)
 
         legacy = select_reward_prior(
-            0.99, "pooled", 0, True, False, 0.03, 0.0, 0,
-            edited, 1.0, 1.0, 1.0, False, 0.04,
+            ModelConfig(
+                0.99, "pooled", 0, True, False, 0.03, 0.0, 0, 1.0, 1.0, 1.0, False, 0.04
+            ),
+            edited,
         )
         self.assertEqual(legacy[-2:], (0.03, 0.04))
         self.assertFalse(legacy[0]["agent"].proper_reward_prior)
         reselected = select_reward_prior(
-            0.99, "pooled", 0, True, False, 0.03, 0.0, 0,
-            legacy[0], 1.0, 1.0, 1.0, True, 0.04,
+            ModelConfig(
+                0.99, "pooled", 0, True, False, 0.03, 0.0, 0, 1.0, 1.0, 1.0, True, 0.04
+            ),
+            legacy[0],
         )
         self.assertEqual(reselected[-2:], (0.01, 0.01))
 
-    @patch("callbacks.render_observed_movement_heatmaps", return_value=None)
-    @patch("callbacks._render_current_charts", return_value=(None, None, None))
+    @patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None)
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
     def test_selecting_proper_reward_prior_uses_big_maze_scale(
         self, _render_charts, _render_movement
     ):
         existing_session = init_session(big_maze=True, reward_prior_std=0.03)
         selected = select_reward_prior(
-            0.995, "tabular", 0, True, False, 0.03, 0.0, 0,
-            existing_session, 1.0, 1.0, 1.0, True, 0.2, True,
+            ModelConfig(
+                0.995, "tabular", 0, True, False, 0.03, 0.0, 0,
+                1.0, 1.0, 1.0, True, 0.2, True,
+            ),
+            existing_session,
         )
         self.assertEqual(selected[-2:], (0.005, 0.01))
         self.assertTrue(selected[0]["agent"].proper_reward_prior)
         self.assertEqual(selected[0]["agent"].reward_prior_std, 0.005)
         self.assertEqual(selected[0]["agent"].reward_prior_kappa, 0.01)
 
-    @patch("callbacks.render_observed_movement_heatmaps", return_value=None)
-    @patch("callbacks._render_current_charts", return_value=(None, None, None))
+    @patch("ui.callbacks.render_observed_movement_heatmaps", return_value=None)
+    @patch("ui.callbacks._render_current_charts", return_value=(None, None, None))
     def test_selecting_big_maze_restricts_neighbors_and_flag_choices(
         self, _render_charts, _render_movement
     ):
         existing_session = init_session(gamma=0.975)
         selected = select_big_maze(
-            0.975, "tabular", MOST_VISITED_FLAG_STATES, False, False, 0.1, 0.0, 0,
-            existing_session, 1.0, 1.0, 1.0, False, 0.01, True, "psrl", 1.0,
+            ModelConfig(
+                0.975, "tabular", MOST_VISITED_FLAG_STATES, False, False, 0.1, 0.0, 0,
+                1.0, 1.0, 1.0, False, 0.01, True, "psrl", 1.0,
+            ),
+            existing_session,
         )
         self.assertTrue(selected[0]["env"].big_maze)
         self.assertTrue(selected[0]["env"].neighbors_only)
         self.assertEqual(selected[0]["gamma"], 0.995)
         self.assertEqual(selected[0]["agent"].gamma, 0.995)
         self.assertEqual(selected[0]["agent"].reward_prior_std, 0.005)
-        self.assertEqual(selected[-5:-1], (0.995, 0.975, 0.005, 0.1))
-        self.assertTrue(selected[-7]["value"])
-        self.assertFalse(selected[-7]["interactive"])
-        self.assertEqual(selected[-6]["value"], 0)
-        self.assertNotIn(MOST_VISITED_FLAG_STATES, [value for _, value in selected[-6]["choices"]])
+        self.assertEqual(selected[-4:-1], (0.995, 0.005, 0.1))
+        self.assertTrue(selected[-6]["value"])
+        self.assertFalse(selected[-6]["interactive"])
+        self.assertEqual(selected[-5]["value"], 0)
+        self.assertNotIn(MOST_VISITED_FLAG_STATES, [value for _, value in selected[-5]["choices"]])
         self.assertEqual(_render_charts.call_args.args[2], 0)
 
         fixed = select_big_maze(
-            0.985, "tabular", 3, True, False, 0.03, 0.0, 0,
-            selected[0], 1.0, 1.0, 1.0, False, 0.01, True, "psrl", 1.0, True, selected[-4], selected[-2],
+            ModelConfig(
+                0.985, "tabular", 3, True, False, 0.03, 0.0, 0,
+                1.0, 1.0, 1.0, False, 0.01, True, "psrl", 1.0, True,
+            ),
+            selected[0], selected[-2],
         )
-        self.assertEqual(fixed[-6]["value"], 3)
-        self.assertEqual(fixed[-5:-1], (0.985, 0.975, 0.03, 0.1))
+        self.assertEqual(fixed[-5]["value"], 3)
+        self.assertEqual(fixed[-4:-1], (0.985, 0.03, 0.1))
         self.assertEqual(fixed[0]["agent"].gamma, 0.985)
         self.assertEqual(fixed[0]["agent"].reward_prior_std, 0.03)
 
         standard = select_big_maze(
-            0.985, "tabular", 3, True, False, 0.03, 0.0, 0,
-            fixed[0], 1.0, 1.0, 1.0, False, 0.01, False, "psrl", 1.0, False, fixed[-4], fixed[-2],
+            ModelConfig(
+                0.985, "tabular", 3, True, False, 0.03, 0.0, 0,
+                1.0, 1.0, 1.0, False, 0.01, False, "psrl", 1.0, False,
+            ),
+            fixed[0], fixed[-2],
         )
         self.assertFalse(standard[0]["env"].big_maze)
-        self.assertEqual(standard[0]["gamma"], 0.975)
-        self.assertEqual(standard[0]["agent"].gamma, 0.975)
+        self.assertEqual(standard[0]["gamma"], 0.99)
+        self.assertEqual(standard[0]["agent"].gamma, 0.99)
         self.assertEqual(standard[0]["agent"].reward_prior_std, 0.1)
-        self.assertEqual(standard[-5:-1], (0.975, None, 0.1, None))
-        self.assertTrue(standard[-7]["interactive"])
-        self.assertEqual(standard[-6]["value"], 3)
-        self.assertIn(MOST_VISITED_FLAG_STATES, [value for _, value in standard[-6]["choices"]])
+        self.assertEqual(standard[-4:-1], (0.99, 0.1, None))
+        self.assertTrue(standard[-6]["interactive"])
+        self.assertEqual(standard[-5]["value"], 3)
+        self.assertIn(MOST_VISITED_FLAG_STATES, [value for _, value in standard[-5]["choices"]])
 
     def test_shared_observed_effect_pools_across_states(self):
         env = DeardenMazeEnv(slip_prob=0.0)
@@ -769,10 +781,6 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         )
         self.assertTrue(np.all(sampled_probabilities[~agent.effect_mask] == 0.0))
         self.assertTrue(np.all(mean_probabilities[~agent.effect_mask] == 0.0))
-        self.assertAlmostEqual(
-            agent.posterior_mean_wall_transition_probability(0, 0),
-            float(np.sum(mean_probabilities[0, 0] * agent.wall_effect_mask[0, 0])),
-        )
 
     def test_action_transition_means_render_in_the_heatmap_layout(self):
         agent = PooledStrensBayesianDP(DeardenMazeEnv())
@@ -826,7 +834,7 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         agent.exception_assignments[second_index, 0] = True
         agent.exception_assignments[first_index, 1] = True
 
-        with patch("rendering._render_action_heatmaps") as render:
+        with patch("visualization.rendering._render_action_heatmaps") as render:
             render_exception_action_transition_heatmaps(agent)
 
         args, kwargs = render.call_args
@@ -846,7 +854,7 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         agent.exception_assignments[:, 1] = True
         agent.exception_assignments[0, 3] = True
 
-        with patch("rendering._render_action_heatmaps") as render:
+        with patch("visualization.rendering._render_action_heatmaps") as render:
             render_pooled_action_transition_heatmaps(agent)
 
         details = render.call_args.kwargs["panel_details"]
@@ -865,7 +873,7 @@ class PooledStrensBayesianDPTests(unittest.TestCase):
         goal_index = env.pos_to_idx(goal)
         agent.exception_assignments[goal_index, 2] = True
 
-        with patch("rendering._render_action_heatmaps") as render:
+        with patch("visualization.rendering._render_action_heatmaps") as render:
             render_exception_action_transition_heatmaps(agent)
 
         movement, resets = render.call_args.args[:2]

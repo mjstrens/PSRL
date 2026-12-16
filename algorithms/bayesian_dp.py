@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import math
 import numpy as np
-from numba import njit
 
-from environment import DeardenMazeEnv
+from environments.protocol import Environment
+from planning.value_iteration import DP_MAX_ITERATIONS, DP_TOLERANCE, solve_dp_kernel
 
 DEFAULT_ZERO_REWARD_PROBABILITY = 0.0
 REWARD_REPORT_THRESHOLD = 0.5
@@ -28,57 +28,6 @@ def compact_state_action(
 DEFAULT_REWARD_PRIOR_STD = 0.1
 DEFAULT_REWARD_PRIOR_KAPPA = 0.01
 DEFAULT_TRANSITION_CONCENTRATION = 1.0
-DP_TOLERANCE = 1e-2
-DP_MAX_ITERATIONS = 1_000
-
-
-@njit(cache=True)
-def _solve_dp_kernel(
-    p_model: np.ndarray,
-    r_model: np.ndarray,
-    successors: np.ndarray,
-    values: np.ndarray,
-    gamma: float,
-    tol: float,
-    max_iters: int,
-) -> tuple[np.ndarray, np.ndarray, int, bool]:
-    n_states, n_actions, n_effects = p_model.shape
-    next_values = np.empty(n_states, dtype=np.float64)
-    iterations = 0
-    converged = False
-    for iteration in range(1, max_iters + 1):
-        difference = 0.0
-        for state in range(n_states):
-            best = -np.inf
-            for action in range(n_actions):
-                expected = 0.0
-                for effect in range(n_effects):
-                    expected += p_model[state, action, effect] * values[
-                        successors[state, action, effect]
-                    ]
-                q_value = r_model[state, action] + gamma * expected
-                if q_value > best or np.isnan(q_value):
-                    best = q_value
-            next_values[state] = best
-            delta = abs(best - values[state])
-            if delta > difference or np.isnan(delta):
-                difference = delta
-        values, next_values = next_values, values
-        iterations = iteration
-        if difference < tol:
-            converged = True
-            break
-
-    q_table = np.empty((n_states, n_actions), dtype=np.float64)
-    for state in range(n_states):
-        for action in range(n_actions):
-            expected = 0.0
-            for effect in range(n_effects):
-                expected += p_model[state, action, effect] * values[
-                    successors[state, action, effect]
-                ]
-            q_table[state, action] = r_model[state, action] + gamma * expected
-    return values, q_table, iterations, converged
 
 
 class StrensBayesianDP:
@@ -88,7 +37,7 @@ class StrensBayesianDP:
 
     def __init__(
         self,
-        env: DeardenMazeEnv,
+        env: Environment,
         gamma: float = 0.99,
         reward_prior_std: float = DEFAULT_REWARD_PRIOR_STD,
         zero_reward_probability: float = DEFAULT_ZERO_REWARD_PROBABILITY,
@@ -139,15 +88,7 @@ class StrensBayesianDP:
                 ]
                 self.effects[s, a, :len(effects)] = effects
                 self.effect_mask[s, a, :len(effects)] = True
-        self.wall_state_mask = np.fromiter(
-            (state[:2] in env.walls for state in env.states),
-            dtype=bool,
-            count=n_s,
-        )
         self.effect_successors = self._effect_successor_indices()
-        self.wall_effect_mask = self.effect_mask & self.wall_state_mask[
-            self.effect_successors
-        ]
 
         self.effect_counts = np.zeros(self.effect_mask.shape, dtype=np.float64)
         self.observed_effect_counts_by_action: dict[
@@ -376,63 +317,6 @@ class StrensBayesianDP:
         p_model = weights / np.sum(weights, axis=2, keepdims=True)
         return p_model, self._sample_rewards(rng)
 
-    def wall_transition_probabilities(self, p_model: np.ndarray) -> np.ndarray:
-        if p_model.shape != self.effect_mask.shape:
-            raise ValueError("p_model shape does not match the effect support.")
-        return np.sum(p_model * self.wall_effect_mask, axis=2)
-
-    def posterior_mean_wall_transition_probability(
-        self,
-        state_index: int,
-        action: int,
-    ) -> float:
-        counts = self.effect_counts[state_index, action]
-        support = self.effect_mask[state_index, action]
-        observed = support & (counts > 0)
-        unseen = support & ~observed
-        unseen_count = int(np.sum(unseen))
-        support_size = int(np.sum(observed)) + int(unseen_count > 0)
-        denominator = float(np.sum(counts)) + support_size * self.transition_concentration
-        wall_effects = self.wall_effect_mask[state_index, action]
-
-        probability_mass = float(
-            np.sum(counts[observed & wall_effects] + self.transition_concentration)
-        )
-        if unseen_count:
-            probability_mass += (
-                self.transition_concentration
-                * float(np.sum(unseen & wall_effects)) / unseen_count
-            )
-        return probability_mass / denominator
-
-    def sampled_reward_contributions_by_wall_transition(
-        self,
-        p_model: np.ndarray,
-        r_model: np.ndarray,
-    ) -> dict[str, float]:
-        if p_model.shape != self.effect_mask.shape:
-            raise ValueError("p_model shape does not match the effect support.")
-        if r_model.shape != self.r_counts.shape:
-            raise ValueError("r_model shape does not match the state-action space.")
-
-        weighted_rewards = p_model * np.maximum(r_model, 0.0)[:, :, None]
-        source_is_wall = self.wall_state_mask[:, None, None]
-        non_wall_effects = self.effect_mask & ~self.wall_effect_mask
-        return {
-            "into_wall": float(
-                np.sum(weighted_rewards * ~source_is_wall * self.wall_effect_mask)
-            ),
-            "between_walls": float(
-                np.sum(weighted_rewards * source_is_wall * self.wall_effect_mask)
-            ),
-            "out_of_wall": float(
-                np.sum(weighted_rewards * source_is_wall * non_wall_effects)
-            ),
-            "non_wall_to_non_wall": float(
-                np.sum(weighted_rewards * ~source_is_wall * non_wall_effects)
-            ),
-        }
-
     def posterior_mean_mdp(self) -> tuple[np.ndarray, np.ndarray]:
         counts = self.effect_counts
         observed = self.effect_mask & (counts > 0)
@@ -467,20 +351,23 @@ class StrensBayesianDP:
         r_model: np.ndarray,
         tol: float = DP_TOLERANCE,
         max_iters: int = DP_MAX_ITERATIONS,
+        *,
+        successors: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        if p_model.shape != self.effect_successors.shape:
-            p_model = np.broadcast_to(p_model, self.effect_successors.shape)
-        if r_model.shape != self.effect_successors.shape[:2]:
-            r_model = np.broadcast_to(r_model, self.effect_successors.shape[:2])
+        effect_successors = self.effect_successors if successors is None else successors
+        if p_model.shape != effect_successors.shape:
+            p_model = np.broadcast_to(p_model, effect_successors.shape)
+        if r_model.shape != effect_successors.shape[:2]:
+            r_model = np.broadcast_to(r_model, effect_successors.shape[:2])
         if self._last_value_estimate is None:
             values = np.zeros(self.env.n_states, dtype=np.float64)
         else:
             values = self._last_value_estimate.copy()
         values, q_table, self.last_solve_iterations, self.last_solve_converged = (
-            _solve_dp_kernel(
+            solve_dp_kernel(
                 p_model,
                 r_model,
-                self.effect_successors,
+                effect_successors,
                 values,
                 self.gamma,
                 tol,

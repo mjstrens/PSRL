@@ -1,0 +1,1409 @@
+from copy import deepcopy
+from dataclasses import fields
+
+import gradio as gr
+
+from algorithms.bayesian_dp import (
+    DEFAULT_REWARD_PRIOR_KAPPA,
+    DEFAULT_REWARD_PRIOR_STD,
+    DEFAULT_TRANSITION_CONCENTRATION,
+    DEFAULT_ZERO_REWARD_PROBABILITY,
+)
+from algorithms.pooled_mdp import PooledStrensBayesianDP
+from algorithms.modelfree import (
+    DEFAULT_EPSILON,
+    DELAYED_Q_BATCH,
+    DELAYED_Q_EPSILON,
+    LEARNING_RATE_POWER,
+    MODEL_FREE_AGENTS,
+    RMAX_KNOWN_COUNT,
+)
+from algorithms.ucbvi import GREEDY_BONUS_SCALE
+from environments.dearden_maze import DeardenMazeEnv
+from evaluation.paper_evaluation import (
+    BIG_MAZE_RUN_COUNT,
+    DEFAULT_PAPER_MODELS,
+    PAPER_PHASE_STEPS,
+    PAPER_RUN_COUNT,
+    reset_paper_evaluation,
+    run_paper_evaluation,
+    stop_paper_evaluation,
+)
+from planning.value_iteration import DP_MAX_ITERATIONS, DP_TOLERANCE
+from training.session import (
+    ALGORITHM_PSRL,
+    ALGORITHM_UCBVI,
+    DEFAULT_BOSS_POSTERIOR_SAMPLES,
+    DEFAULT_EPISODE_STEP_LIMIT,
+    DEFAULT_POSTERIOR_SAMPLES,
+    DEFAULT_RESAMPLING_THRESHOLD,
+    DEFAULT_RIVER_SWIM_OPTIONS,
+    DEFAULT_TRAINING_PROPER_REWARD_PRIOR,
+    DEFAULT_TRAINING_STOCHASTIC_REWARD,
+    ENVIRONMENT_DEARDEN,
+    ENVIRONMENT_RIVERSWIM,
+    HYPOTHESIS_RESAMPLE_INTERVAL,
+    RESAMPLING_COUNT_THRESHOLD,
+    RESAMPLING_FIXED_INTERVAL,
+    RIVERSWIM_EPISODE_STEPS,
+)
+from ui.callbacks import (
+    ALGORITHM_LABELS,
+    environment_default_gamma,
+    reset_agent,
+    run_rollout,
+    run_training,
+    select_big_maze,
+    select_reward_prior,
+    set_chart_interval,
+    set_environment,
+    set_expected_chart_visibility,
+    set_movement_chart_visibility,
+    set_reward_chart_visibility,
+    set_trajectory_chart_visibility,
+    stop_training,
+    update_episode_timeout_default,
+    update_flag_state,
+)
+from ui.state import FLAG_STATE_CHOICES, ChartSettings, ModelConfig, with_config
+from ui.numeric import ClippedNumber, ClippedSlider
+from visualization.rendering import MOST_VISITED_FLAG_STATES, REWARD_RATE_STEPS
+
+
+def _river_swim_spec(settings: ChartSettings) -> dict | None:
+    if settings.environment != ENVIRONMENT_RIVERSWIM:
+        return None
+    return dict(settings.river_swim)
+
+
+def _paper_evaluation_callbacks(names):
+    """Build paper-evaluation handlers that read the Gradio inputs by name.
+
+    `names` lists the inputs in order; the run handler also takes the saved
+    evaluation state as its last input.
+    """
+    def options(values):
+        options = dict(zip(names, values, strict=True))
+        models = list(options.pop("model_free"))
+        for family in ("psrl", "boss", "ucbvi"):
+            enabled = options.pop(f"{family}_enabled")
+            selected = options.pop(f"{family}_models")
+            if enabled:
+                models.extend(selected)
+        if options.pop("rmax_enabled"):
+            models.append("rmax")
+        settings = options.pop("chart_settings")
+        return {**options, "models": models, "river_swim": _river_swim_spec(settings)}
+
+    def reset(*values):
+        return reset_paper_evaluation(**options(values))
+
+    def run(*values):
+        *values, evaluation = values
+        yield from run_paper_evaluation(evaluation=evaluation, **options(values))
+
+    return reset, run
+
+
+DEFAULT_ENVIRONMENT = ENVIRONMENT_RIVERSWIM
+DEFAULT_RIVERSWIM = DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM
+ALGORITHM_FAMILIES = {
+    ALGORITHM_PSRL: (ALGORITHM_PSRL,),
+    "non_bayesian": (ALGORITHM_UCBVI, "rmax"),
+    "model_free": tuple(name for name in MODEL_FREE_AGENTS if name != "rmax"),
+}
+
+
+def _select_algorithm_family(family: str):
+    algorithms = ALGORITHM_FAMILIES[family]
+    return gr.update(
+        choices=[(ALGORITHM_LABELS[name], name) for name in algorithms],
+        value=algorithms[0],
+        visible=family != ALGORITHM_PSRL,
+    )
+
+
+def _algorithm_display_updates(algorithm: str, show_reward: bool, show_movement: bool):
+    psrl = algorithm == ALGORITHM_PSRL
+    model_free = algorithm in ALGORITHM_FAMILIES["model_free"]
+    if model_free:
+        value_title = "Learned Values & Greedy Policy"
+        trajectory_title = "Recent Trajectories & Learned Values"
+    elif algorithm == "rmax":
+        value_title = "Optimistic Values & Greedy Policy"
+        trajectory_title = "Recent Trajectories & Optimistic Values"
+    else:
+        value_title = "Expected Return Heatmap & Greedy Policy"
+        trajectory_title = (
+            "Recent Trajectories and Sampled Expected Returns"
+            if psrl else "Recent Trajectories & Policy Values"
+        )
+    parameter_notes = {
+        ALGORITHM_PSRL: "",
+        ALGORITHM_UCBVI: (
+            "Uses an empirical model with a Bernstein-Freedman exploration bonus. "
+            "Choose the greedy limit above to reduce the bonus."
+        ),
+        "rmax": (
+            f"State-action pairs become known after {RMAX_KNOWN_COUNT} observations. "
+            "Unknown pairs retain optimistic values; planning uses the fixed-step interval."
+        ),
+        "qlearning": (
+            f"Epsilon-greedy exploration: epsilon={DEFAULT_EPSILON:g}. "
+            f"Learning rate: visits^(-{LEARNING_RATE_POWER:g})."
+        ),
+        "double_q": (
+            f"Epsilon-greedy exploration: epsilon={DEFAULT_EPSILON:g}. "
+            f"Two Q tables; learning rate: visits^(-{LEARNING_RATE_POWER:g})."
+        ),
+        "delayed_q": (
+            f"Optimistic initial values; batch size={DELAYED_Q_BATCH}, "
+            f"epsilon_1={DELAYED_Q_EPSILON:g}."
+        ),
+    }
+    return (
+        gr.update(value="🎲 Hypothesis" if psrl else "🎲 Policy rollout"),
+        gr.update(value=f"### {value_title}"),
+        gr.update(label=value_title),
+        gr.update(value=f"### {trajectory_title}"),
+        gr.update(label=trajectory_title),
+        gr.update(visible=psrl),
+        gr.update(visible=not model_free),
+        gr.update(visible=psrl and show_reward),
+        gr.update(visible=not model_free and show_movement),
+        gr.update(label="Show learned value heatmap" if model_free else "Show expected return heatmap"),
+        gr.update(value=parameter_notes[algorithm], visible=not psrl),
+    )
+
+
+def _learning_curve_title(big_maze: bool, settings: ChartSettings | None = None) -> str:
+    if settings is not None and settings.environment == ENVIRONMENT_RIVERSWIM:
+        steps = 8 + 2 * int(settings.river_swim.get("n_states", 20))
+    else:
+        steps = REWARD_RATE_STEPS * (DeardenMazeEnv.BIG_MAZE_SCALE if big_maze else 1)
+    return f"Returns & Reward per {steps} Steps"
+
+
+def _update_learning_curve_title(big_maze: bool, settings: ChartSettings | None = None):
+    title = _learning_curve_title(big_maze, settings)
+    return gr.update(value=f"### {title}"), gr.update(label=title)
+
+
+def _update_paper_run_count(big_maze: bool, current: int, standard: int | None):
+    if big_maze:
+        return BIG_MAZE_RUN_COUNT, int(current)
+    return (PAPER_RUN_COUNT if standard is None else standard), None
+
+
+def _select_posterior_method(method: str):
+    if method not in ("Thompson", "BOSS"):
+        raise ValueError(f"Unknown posterior-sampling method: {method}")
+    boss = method == "BOSS"
+    return (
+        gr.update(value=DEFAULT_BOSS_POSTERIOR_SAMPLES if boss else 1, visible=boss),
+        gr.update(value=RESAMPLING_COUNT_THRESHOLD if boss else RESAMPLING_FIXED_INTERVAL),
+        gr.update(visible=boss),
+    )
+
+
+def _replicate_strens_settings(
+    settings: ChartSettings,
+    n_states: float,
+    p_right: float,
+    reward_left: float,
+    reward_right: float,
+    river_mode: str,
+    any_successor: bool,
+):
+    config = ModelConfig(
+        gamma=environment_default_gamma(ENVIRONMENT_DEARDEN),
+        posterior_model="tabular",
+        flag_state=MOST_VISITED_FLAG_STATES,
+        neighbors_only=True,
+        include_wall_states=False,
+        reward_prior_std=DEFAULT_REWARD_PRIOR_STD,
+        zero_reward_probability=DEFAULT_ZERO_REWARD_PROBABILITY,
+        episode_step_limit=DEFAULT_EPISODE_STEP_LIMIT,
+        stochastic_reward=False,
+    )
+    updates = dict(zip(
+        environment_outputs,
+        set_environment(
+            settings, ENVIRONMENT_DEARDEN, n_states, p_right,
+            reward_left, reward_right, river_mode, any_successor,
+        ),
+        strict=True,
+    ))
+    updates.update({
+        model_controls[field.name]: gr.update(value=getattr(config, field.name))
+        for field in fields(ModelConfig)
+    })
+    updates.update({
+        environment_dropdown: ENVIRONMENT_DEARDEN,
+        algorithm_family_dropdown: ALGORITHM_PSRL,
+        algorithm_dropdown: _select_algorithm_family(ALGORITHM_PSRL),
+        posterior_method_dropdown: gr.update(value="Thompson", visible=True),
+        posterior_model_dropdown: gr.update(value="tabular", visible=True),
+        big_maze_checkbox: gr.update(value=False, visible=True),
+        stochastic_reward_checkbox: gr.update(value=False, visible=True),
+        neighbors_only_checkbox: gr.update(value=True, visible=True, interactive=True),
+        include_wall_states_checkbox: gr.update(value=False, visible=True),
+        flag_state_dropdown: gr.update(
+            value=MOST_VISITED_FLAG_STATES, choices=FLAG_STATE_CHOICES, visible=True,
+        ),
+        episode_timeout_slider: gr.update(value=DEFAULT_EPISODE_STEP_LIMIT, visible=True),
+        posterior_samples_input: gr.update(value=DEFAULT_POSTERIOR_SAMPLES, visible=False),
+        resampling_strategy_dropdown: gr.update(value=RESAMPLING_FIXED_INTERVAL, visible=True),
+        resampling_threshold_input: gr.update(value=DEFAULT_RESAMPLING_THRESHOLD, visible=False),
+        tabular_concentration_input: gr.update(value=DEFAULT_TRANSITION_CONCENTRATION, visible=True),
+        pooled_shared_concentration_input: gr.update(
+            value=config.alpha_shared, visible=False,
+        ),
+        pooled_local_concentration_input: gr.update(
+            value=config.alpha_specific, visible=False,
+        ),
+        reward_prior_std_input: gr.update(value=DEFAULT_REWARD_PRIOR_STD, visible=True),
+        proper_reward_prior_input: gr.update(value=False, visible=True),
+        reward_prior_kappa_input: gr.update(value=DEFAULT_REWARD_PRIOR_KAPPA, visible=False),
+        episode_timeout_override_state: None,
+        standard_reward_prior_std_state: None,
+        paper_run_count_slider: PAPER_RUN_COUNT,
+        standard_paper_run_count_state: None,
+        play_btn: gr.update(visible=True),
+        pause_btn: gr.update(visible=False),
+    })
+    return updates
+
+
+def _reset_all_settings():
+    return {control: deepcopy(default) for control, default in _reset_all_defaults.items()}
+
+
+def _number_commit(control: ClippedNumber, event_name: str):
+    return getattr(control, event_name)(
+        fn=lambda value: value,
+        inputs=[control],
+        outputs=[control],
+    )
+
+
+def _posterior_controls_visibility(
+    algorithm: str, method: str, resampling_strategy: str
+):
+    psrl = algorithm == ALGORITHM_PSRL
+    return (
+        gr.update(visible=psrl and method == "BOSS"),
+        gr.update(visible=psrl),
+        gr.update(visible=psrl and resampling_strategy == RESAMPLING_COUNT_THRESHOLD),
+        gr.update(visible=psrl),
+    )
+
+
+INFO_CSS = """
+.evaluation-suboptions {
+    padding-left: 1rem;
+}
+.evaluation-results th {
+    font-family: system-ui, sans-serif;
+    font-weight: 700;
+}
+.psrl-optimality-note > .label-wrap > span:first-child {
+    font-style: italic;
+}
+.info-text {
+    display: none !important;
+}
+.info-text:popover-open {
+    display: block !important;
+    position: fixed;
+    margin: 0;
+    width: min(28rem, calc(100vw - 2rem));
+    max-height: calc(100vh - 2rem);
+    overflow: auto;
+    box-sizing: border-box;
+    padding: 10px 14px;
+    font-size: var(--text-md);
+    color: var(--body-text-color);
+    background: var(--background-fill-primary);
+    border: 1px solid var(--border-color-primary);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-drop-lg);
+    overflow-wrap: anywhere;
+}
+.info-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.4rem;
+    height: 1.4rem;
+    margin-left: 0.4rem;
+    padding: 0;
+    border: 1px solid var(--border-color-primary);
+    border-radius: 50%;
+    background: var(--background-fill-secondary);
+    color: var(--body-text-color);
+    font: bold 0.85rem Georgia, serif;
+    cursor: pointer;
+    vertical-align: middle;
+}
+.info-toggle:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+}
+[data-testid="block-info"]:has(+ .info-toggle) {
+    display: inline;
+}
+.checkbox-container:has(~ .info-toggle) {
+    display: inline-flex !important;
+    width: auto;
+    max-width: calc(100% - 2rem);
+    vertical-align: middle;
+}
+"""
+
+INFO_JS = """
+() => {
+    let nextId = 0;
+    const installHelp = () => {
+        document.querySelectorAll(".info-text:not([popover])").forEach(info => {
+            const block = info.closest(".block");
+            const label = block?.querySelector(
+                '[data-testid="block-info"], .label-text'
+            )?.textContent.trim() || "this setting";
+            info.id = `setting-info-${nextId++}`;
+            info.setAttribute("popover", "auto");
+            const button = document.createElement("button");
+            button.type = "button";
+            button.popoverTargetElement = info;
+            button.className = "info-toggle";
+            button.textContent = "i";
+            button.setAttribute("aria-label", `Information: ${label}`);
+            button.setAttribute("aria-controls", info.id);
+            button.setAttribute("aria-expanded", "false");
+            button.onclick = event => {
+                // Some Gradio controls place their info inside the input label.
+                event.preventDefault();
+                event.stopPropagation();
+                info.togglePopover();
+                if (!info.matches(":popover-open")) return;
+                const anchor = button.getBoundingClientRect();
+                const width = info.offsetWidth;
+                const height = info.offsetHeight;
+                info.style.left = `${Math.max(16, Math.min(
+                    anchor.left, innerWidth - width - 16
+                ))}px`;
+                info.style.top = `${Math.max(16, Math.min(
+                    anchor.bottom + 6, innerHeight - height - 16
+                ))}px`;
+            };
+            info.addEventListener("toggle", () => {
+                button.setAttribute("aria-expanded", String(
+                    info.matches(":popover-open")
+                ));
+            });
+            info.before(button);
+        });
+    };
+    installHelp();
+    new MutationObserver(installHelp).observe(
+        document.querySelector(".gradio-container"),
+        {childList: true, subtree: true}
+    );
+    const closeHelp = () => {
+        document.querySelectorAll(".info-text:popover-open").forEach(
+            info => info.hidePopover()
+        );
+    };
+    document.addEventListener("keydown", event => {
+        if (event.key === "Escape" &&
+            document.querySelector(".info-text:popover-open")) {
+            event.preventDefault();
+            event.stopPropagation();
+            closeHelp();
+        }
+    }, true);
+    document.addEventListener("scroll", event => {
+        if (!event.target.closest?.(".info-text")) closeHelp();
+    }, true);
+    window.addEventListener("resize", closeHelp);
+}
+"""
+
+with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learning") as demo:
+    gr.Markdown(
+        "## Explorations in Posterior Sampling for Reinforcement Learning\n"
+        "Compare posterior-sampling agents with other RL methods on the Dearden Maze and RiverSwim."
+    )
+    session_state = gr.State()
+    chart_settings_state = gr.State(ChartSettings(
+        environment=DEFAULT_ENVIRONMENT,
+        river_swim=DEFAULT_RIVER_SWIM_OPTIONS,
+    ))
+    paper_evaluation_state = gr.State()
+    episode_timeout_override_state = gr.State(None)
+    standard_reward_prior_std_state = gr.State()
+    standard_paper_run_count_state = gr.State()
+
+    with gr.Tabs():
+        with gr.Tab("Interactive training"):
+            with gr.Accordion(
+                "Why is Posterior Sampling Better than Optimism for Reinforcement Learning?",
+                open=False,
+                elem_classes=["psrl-optimality-note"],
+            ):
+                gr.Markdown(
+                    r"""**Posterior Sampling for Reinforcement Learning (PSRL)** explores by sampling a single MDP
+from its posterior per episode. For finite-horizon tabular problems, Osband, Russo,
+and Van Roy (*NeurIPS*, 2013) established a Bayesian regret bound of
+$\tilde{O}(HS\sqrt{AT})$, subsequently tightened by Osband and Van Roy (*ICML*, 2017)
+to $\tilde{O}(H\sqrt{SAT})$, matching existing minimax regret lower-bound dependence
+on states $S$, actions $A$, and total timesteps $T$, with episode horizon $H$.
+These results show that statistically efficient exploration does not require
+explicitly optimistic model-merging: unlike **BOSS** (Asmuth et al., *UAI*, 2009),
+PSRL plans using one sampled model rather than an action space expanded across
+$K$ samples.""",
+                    latex_delimiters=[{"left": "$", "right": "$", "display": False}],
+                )
+
+            with gr.Row():
+                with gr.Column(scale=1):
+                    with gr.Row():
+                        rewind_btn = gr.Button("⏮ Reset")
+                        # one Train/Pause control: only the button matching the current state is shown
+                        play_btn = gr.Button("▶ Train", variant="primary")
+                        pause_btn = gr.Button("⏸ Pause", variant="stop", visible=False)
+                        rollout_btn = gr.Button("🎲 Hypothesis")
+                    environment_dropdown = gr.Dropdown(
+                        choices=[
+                            ("Dearden Maze", ENVIRONMENT_DEARDEN),
+                            ("RiverSwim", ENVIRONMENT_RIVERSWIM),
+                        ],
+                        value=DEFAULT_ENVIRONMENT,
+                        label="Environment",
+                        info="Changing it starts a fresh session.",
+                    )
+                    algorithm_family_dropdown = gr.Dropdown(
+                        choices=[
+                            ("PSRL", ALGORITHM_PSRL),
+                            ("Non-Bayesian model-based", "non_bayesian"),
+                            ("Model-free", "model_free"),
+                        ],
+                        value=ALGORITHM_PSRL,
+                        label="Algorithm family",
+                        info=(
+                            "PSRL samples models from a Bayesian posterior. Non-Bayesian "
+                            "model-based methods use empirical models and optimistic planning. "
+                            "Model-free methods learn action values directly. Changing the "
+                            "algorithm starts a fresh session."
+                        ),
+                    )
+                    algorithm_dropdown = gr.Dropdown(
+                        choices=[("PSRL", ALGORITHM_PSRL)],
+                        value=ALGORITHM_PSRL,
+                        label="Method",
+                        visible=False,
+                    )
+                    posterior_model_dropdown = gr.Dropdown(
+                        choices=[
+                            ("Tabular", "tabular"),
+                            ("Pooled (action-shared + local exceptions)", "pooled"),
+                        ],
+                        value="tabular",
+                        label="Posterior model",
+                        info=(
+                            "Pooled mode shares ordinary movement effects across states "
+                            "for each action, with a positive prior for every shared effect. "
+                            "Exceptions are updated over four Gibbs cycles per hypothesis, "
+                            "starting from the previous assignments. Pairs where any shared "
+                            "effect is illegal are exceptions. Changing model or "
+                            "concentrations starts a fresh session."
+                        ),
+                    )
+                    posterior_method_dropdown = gr.Dropdown(
+                        choices=[
+                            ("Thompson (Strens 2000)", "Thompson"),
+                            ("BOSS (Asmuth & Littman, 2000)", "BOSS"),
+                        ],
+                        value="Thompson",
+                        label="Posterior-sampling method",
+                        info=(
+                            "Thompson uses one posterior sample and defaults to fixed-interval "
+                            "resampling. BOSS defaults to five samples and count-threshold "
+                            "resampling. Override resampling in Algorithm parameters."
+                        ),
+                    )
+                    ucbvi_bonus_scale_input = gr.Checkbox(
+                        value=False,
+                        label=f"UCBVI-BF (greedy limit, bonus scale = {GREEDY_BONUS_SCALE:g})",
+                        info=(
+                            "Off: the full theoretical Bernstein-Freedman bonus (scale 1), capped at "
+                            "r_max/(1-γ). On: scale the bonus by 1e-6, so optimism only breaks ties "
+                            "and the agent is essentially greedy on the empirical model. Tuned on "
+                            "the standard maze; it forfeits the regret guarantee."
+                        ),
+                        visible=False,
+                    )
+                    with gr.Accordion("Environment parameters", open=False) as environment_accordion:
+                        with gr.Column(visible=DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM) as river_swim_group:
+                            river_mode_radio = gr.Radio(
+                                ["Continuing", "Episodic"],
+                                value="Episodic" if DEFAULT_RIVER_SWIM_OPTIONS["episodic"] else "Continuing",
+                                label="Task type",
+                                info=(
+                                    "Continuing: never resets (returns reported per "
+                                    f"{RIVERSWIM_EPISODE_STEPS}-step block). Episodic: the state resets "
+                                    "to the start after the episode timeout."
+                                ),
+                            )
+                            river_any_successor_checkbox = gr.Checkbox(
+                                value=not DEFAULT_RIVER_SWIM_OPTIONS["neighbors_only"],
+                                label="Successors can be any state",
+                                info=(
+                                    "Checked: the agent allows a transition from any state to any "
+                                    "state; unchecked: only itself and its immediate neighbours. "
+                                    "Changing this starts a fresh session."
+                                ),
+                            )
+                            river_n_states_slider = ClippedSlider(
+                                2, 30, value=DEFAULT_RIVER_SWIM_OPTIONS["n_states"], step=1,
+                                label="RiverSwim states",
+                                info="More states make the large right-bank reward harder to find.",
+                            )
+                            river_p_right_input = ClippedNumber(
+                                minimum=0.05, maximum=0.95,
+                                value=DEFAULT_RIVER_SWIM_OPTIONS["p_right"], step=0.05,
+                                label="P(swim right succeeds)",
+                                info=(
+                                    "Swimming right moves forward from interior states with this probability (paper: 0.35), "
+                                    "is swept back with 0.05, and otherwise stays. Lower is harder."
+                                ),
+                            )
+                            with gr.Row():
+                                river_reward_left_input = ClippedNumber(
+                                    value=DEFAULT_RIVER_SWIM_OPTIONS["reward_left"],
+                                    label="Left-bank reward", min_width=0,
+                                    info="Small, easy reward: paid for swimming left in the first state (paper: 5/1000).",
+                                )
+                                river_reward_right_input = ClippedNumber(
+                                    value=DEFAULT_RIVER_SWIM_OPTIONS["reward_right"],
+                                    label="Right-bank reward", min_width=0,
+                                    info="Large, hard-to-reach reward: paid when staying in the last state after swimming right (probability 0.6).",
+                                )
+                        big_maze_checkbox = gr.Checkbox(
+                            value=False,
+                            visible=not DEFAULT_RIVERSWIM,
+                            label="Big Maze (18×21)",
+                            info=(
+                                "Split each original cell into 3×3 cells. Requires "
+                                "immediate-neighbour successors; changing this starts a fresh session. "
+                                "Switching back sets the standard-maze discount default "
+                                "and restores the reward prior scale."
+                            ),
+                        )
+                        stochastic_reward_checkbox = gr.Checkbox(
+                            value=DEFAULT_TRAINING_STOCHASTIC_REWARD,
+                            visible=not DEFAULT_RIVERSWIM,
+                            label="Stochastic reward",
+                            info=(
+                                "At the goal: 1 flag pays 1; 2 flags pay 1 or 3 (50/50); "
+                                "3 flags pay 1 (75%) or 9 (25%). Means are unchanged (1, 2, 3). "
+                                "Changing this starts a fresh session."
+                            ),
+                        )
+                        neighbors_only_checkbox = gr.Checkbox(
+                            value=True,
+                            visible=not DEFAULT_RIVERSWIM,
+                            label="Limit successors to immediate neighbours",
+                            info=(
+                                "Checked: self and immediate neighbours; unchecked: any state in "
+                                "the selected state space. Big Maze requires this option. "
+                                "The goal still resets to start."
+                            ),
+                        )
+                        include_wall_states_checkbox = gr.Checkbox(
+                            value=False,
+                            visible=not DEFAULT_RIVERSWIM,
+                            label="Include wall cells as model states",
+                            info=(
+                                "Wall cells can be hypothesized as successors, but the simulator "
+                                "still blocks movement into them."
+                            ),
+                        )
+                        episode_timeout_slider = ClippedSlider(
+                            0,
+                            200,
+                            value=DEFAULT_EPISODE_STEP_LIMIT,
+                            visible=not DEFAULT_RIVERSWIM,
+                            step=1,
+                            label="Optional episode timeout (moves)",
+                            info="0 disables the timeout.",
+                        )
+                    with gr.Accordion("Algorithm parameters", open=False) as algorithm_accordion:
+                        gamma_slider = ClippedSlider(
+                            0.8,
+                            0.999,
+                            value=environment_default_gamma(DEFAULT_ENVIRONMENT),
+                            step=0.005,
+                            label="Discount factor γ",
+                            info=(
+                                "Selecting an environment sets its default: 0.99 for Dearden Maze "
+                                "and RiverSwim, 0.995 for Big Maze. You can override it; evaluation "
+                                "uses the same value."
+                            ),
+                        )
+                        algorithm_parameter_notes = gr.Markdown(visible=False)
+                        posterior_samples_input = ClippedNumber(
+                            value=DEFAULT_POSTERIOR_SAMPLES,
+                            minimum=1,
+                            maximum=20,
+                            step=1,
+                            precision=0,
+                            label="Posterior MDP samples K",
+                            info="For K > 1, planning maximizes over all sampled action versions.",
+                            visible=False,
+                        )
+                        resampling_strategy_dropdown = gr.Dropdown(
+                            choices=[
+                                ("Fixed-step interval", RESAMPLING_FIXED_INTERVAL),
+                                ("State-action count threshold", RESAMPLING_COUNT_THRESHOLD),
+                            ],
+                            value=RESAMPLING_FIXED_INTERVAL,
+                            label="PSRL resampling strategy",
+                            info="Resample after any state-action pair accumulates B observations since the previous posterior set.",
+                        )
+                        resampling_threshold_input = ClippedNumber(
+                            value=DEFAULT_RESAMPLING_THRESHOLD,
+                            minimum=1,
+                            maximum=1000,
+                            step=1,
+                            precision=0,
+                            label="Count threshold B",
+                            visible=False,
+                        )
+                        tabular_concentration_input = ClippedNumber(
+                            value=DEFAULT_TRANSITION_CONCENTRATION,
+                            label="Tabular transition concentration α",
+                            info="Positive pseudo-count per active effect.",
+                        )
+                        pooled_shared_concentration_input = ClippedNumber(
+                            value=PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+                            label="Pooled shared concentration α",
+                            info="Positive pseudo-count for each modal shared effect.",
+                            visible=False,
+                        )
+                        pooled_local_concentration_input = ClippedNumber(
+                            value=PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+                            label="Pooled local concentration α",
+                            info="Positive pseudo-count per active exception effect.",
+                            visible=False,
+                        )
+                        reward_prior_std_input = ClippedNumber(
+                            value=DEFAULT_REWARD_PRIOR_STD,
+                            label="Reward prior scale σ₀",
+                            info=(
+                                "Positive scale for reward noise. In proper-prior mode, the "
+                                "conditional prior standard deviation of the mean is σ/√κ₀. "
+                                "Selecting Big Maze sets σ₀ to 0.005; you can adjust it."
+                            ),
+                        )
+                        proper_reward_prior_input = gr.Checkbox(
+                            value=DEFAULT_TRAINING_PROPER_REWARD_PRIOR,
+                            label="Use proper reward prior",
+                            info=(
+                                "Use a coherent Normal-Gamma prior and posterior for each "
+                                "state-action reward. Enabling sets κ₀ to 0.01 and σ₀ "
+                                "to 0.01 (0.005 for Big Maze), and starts a fresh session."
+                            ),
+                        )
+                        reward_prior_kappa_input = ClippedNumber(
+                            value=DEFAULT_REWARD_PRIOR_KAPPA,
+                            label="Reward prior mean weight κ₀",
+                            info=(
+                                "Positive effective prior observation count in proper-prior "
+                                "mode. Smaller values make observations dominate more quickly."
+                            ),
+                            visible=True,
+                        )
+                        zero_reward_probability_input = ClippedSlider(
+                            minimum=0.0,
+                            maximum=1.0,
+                            step=0.01,
+                            value=DEFAULT_ZERO_REWARD_PROBABILITY,
+                            label="Prior probability of zero reward",
+                            info="Disabled for now; fixed at zero.",
+                            interactive=False,
+                            visible=False,
+                        )
+                    with gr.Accordion("Diagnostics", open=False) as diagnostics_accordion:
+                        flag_state_dropdown = gr.Dropdown(
+                            choices=FLAG_STATE_CHOICES,
+                            value=MOST_VISITED_FLAG_STATES,
+                            visible=not DEFAULT_RIVERSWIM,
+                            label="Flag-state value slice",
+                            info="Most visited is unavailable for Big Maze.",
+                        )
+                        show_reward_distribution_checkbox = gr.Checkbox(
+                            value=True,
+                            label="Show reward distribution",
+                            info=(
+                                "Shows all state-action rewards in the latest training sample "
+                                "(updated after each episode) or initial rollout hypothesis."
+                            ),
+                        )
+                        show_movement_heatmap_checkbox = gr.Checkbox(
+                            value=False,
+                            label="Show action transition heatmaps",
+                            info=(
+                                "Off by default; switched on automatically for the pooled model. "
+                                "Pooled mode also shows mean local transitions and counts for "
+                                "sampled exception state-actions in the latest hypothesis, plus "
+                                "maps of observed sampled exceptions by location and action."
+                            ),
+                        )
+                        show_expected_return_checkbox = gr.Checkbox(
+                            value=True, label="Show expected return heatmap",
+                        )
+                        show_trajectory_checkbox = gr.Checkbox(
+                            value=True, label="Show recent trajectories heatmap",
+                        )
+                        chart_interval_input = ClippedNumber(
+                            value=10,
+                            minimum=1,
+                            precision=0,
+                            label="Update charts every N episodes",
+                            info="The performance chart and status update every episode.",
+                        )
+                    reset_all_btn = gr.Button("Reset All")
+                    replicate_strens_btn = gr.Button("Replicate (Strens, 2000) settings")
+
+                with gr.Column(scale=3):
+                    with gr.Column() as expected_return_column:
+                        expected_return_title = gr.Markdown("### Expected Return Heatmap & Greedy Policy")
+                        combined_out = gr.Image(
+                            label="Expected Return Heatmap & Greedy Policy",
+                            show_label=False,
+                            type="numpy",
+                        )
+                    with gr.Column() as trajectory_column:
+                        trajectory_title = gr.Markdown("### Recent Trajectories and Sampled Expected Returns")
+                        trajectory_out = gr.Image(
+                            label="Recent Trajectories and Sampled Expected Returns",
+                            show_label=False,
+                            type="numpy",
+                        )
+                    reward_distribution_out = gr.Image(
+                        label="Sampled reward distribution",
+                        alt_text="Histogram of sampled rewards across all state-action pairs.",
+                        type="numpy",
+                        interactive=False,
+                        visible=True,
+                    )
+                    movement_heatmap_out = gr.Image(
+                        label="Action transition heatmaps",
+                        interactive=False,
+                        type="numpy",
+                        visible=False,
+                    )
+                    initial_title = _learning_curve_title(False, chart_settings_state.value)
+                    learning_curve_title = gr.Markdown(f"### {initial_title}")
+                    learning_curve_out = gr.Image(
+                        label=initial_title,
+                        show_label=False,
+                        type="numpy",
+                    )
+                    with gr.Accordion("Status & Metrics", open=False):
+                        status_out = gr.Textbox(show_label=False, interactive=False)
+
+            with gr.Accordion("About", open=False):
+                gr.Markdown(
+                    "Uses the 6×7 Dearden Maze environment from acguez/bamcp or an expanded 18×21 Big Maze, "
+                    "with three flags, "
+                    "0.1 perpendicular-action slip, exit-triggered flag collection, and reward equal to collected "
+                    "flags on reaching the goal, followed immediately by reset to start. Choose the tabular "
+                    "Strens Bayesian DP posterior or its two-level pooled variant, which shares action-level "
+                    "transition effects by default and samples local state-action exceptions. Both run value "
+                    "iteration over the selected state space. The app resamples "
+                    "its hypothesis every 24 steps (72 in Big Maze) and "
+                    "continues training until Pause. The sampled reward model can be shown "
+                    "during training or before a hypothesis rollout begins. By default episodes have no artificial timeout "
+                    "(paper behavior); an optional timeout is available below. The performance chart refreshes "
+                    "each episode; other charts refresh at the selected interval. Rewards use a state-action model with unknown "
+                    "mean and precision; an optional proper Normal-Gamma prior is available. "
+                    "DP value iteration is capped at "
+                    f"{DP_MAX_ITERATIONS} sweeps at tolerance {DP_TOLERANCE:g}; if it does not "
+                    "converge, the last iterate is used."
+                )
+
+        # keep at most one configuration accordion open at a time
+        configuration_accordions = (
+            environment_accordion, algorithm_accordion, diagnostics_accordion,
+        )
+        for opened in configuration_accordions:
+            others = [a for a in configuration_accordions if a is not opened]
+            opened.expand(
+                lambda count=len(others): [gr.Accordion(open=False)] * count,
+                outputs=others,
+                show_progress="hidden",
+            )
+
+        with gr.Tab("Evaluation"):
+            gr.Markdown(
+                "## Multiple Comparison Runs\n"
+                "By default, run 16 independent paired standard-maze trials (4 for Big Maze) for the selected models "
+                "(PSRL, BOSS, UCBVI, R-Max, and/or Q-learning variants), each with "
+                f"eight {PAPER_PHASE_STEPS:,}-step phases "
+                f"({PAPER_PHASE_STEPS * DeardenMazeEnv.BIG_MAZE_SCALE:,} steps for Big Maze). "
+                "RiverSwim phases are 1,250 steps. "
+                "Progress is saved every 5,000 steps so evaluation can be paused "
+                "and resumed. The results table updates at the end of every phase. "
+                "PSRL and BOSS use their default "
+                "sampling settings. Each checked suboption runs "
+                "independently and gets its own results column; unchecked parent methods are excluded."
+            )
+            with gr.Row():
+                with gr.Column(scale=1):
+                    paper_run_count_slider = ClippedSlider(
+                        1,
+                        PAPER_RUN_COUNT,
+                        value=PAPER_RUN_COUNT,
+                        step=1,
+                        label="Independent runs",
+                        info="The paper used 16 standard-maze runs; Big Maze defaults to 4.",
+                    )
+                    gr.Markdown("### Model-based methods")
+                    paper_psrl_checkbox = gr.Checkbox(value=True, label="PSRL (Thompson)")
+                    with gr.Column(elem_classes=["evaluation-suboptions"]) as paper_psrl_options:
+                        paper_psrl_models_group = gr.CheckboxGroup(
+                            choices=[("Tabular", "tabular"), ("Pooled", "pooled")],
+                            value=["tabular"],
+                            label="PSRL posterior models",
+                            show_label=False,
+                        )
+                    paper_boss_checkbox = gr.Checkbox(value=True, label="BOSS")
+                    with gr.Column(elem_classes=["evaluation-suboptions"]) as paper_boss_options:
+                        paper_boss_models_group = gr.CheckboxGroup(
+                            choices=[("Tabular", "boss_tabular"), ("Pooled", "boss_pooled")],
+                            value=["boss_tabular"],
+                            label="BOSS posterior models",
+                            show_label=False,
+                        )
+                    paper_ucbvi_checkbox = gr.Checkbox(value=False, label="UCBVI")
+                    paper_ucbvi_models_group = gr.CheckboxGroup(
+                        choices=[
+                            ("Theory: bonus=1", "ucbvi_theory"),
+                            ("Greedy limit: bonus = 1e-6", "ucbvi_greedy"),
+                        ],
+                        value=["ucbvi_theory", "ucbvi_greedy"],
+                        visible=False,
+                        label="UCBVI variants",
+                        show_label=False,
+                        elem_classes=["evaluation-suboptions"],
+                    )
+                    paper_rmax_checkbox = gr.Checkbox(value=True, label="R-Max")
+                    gr.Markdown("### Model-free methods")
+                    paper_model_free_group = gr.CheckboxGroup(
+                        choices=[
+                            ("Q-learning", "qlearning"),
+                            ("Delayed Q-learning", "delayed_q"),
+                            ("Double Q-learning", "double_q"),
+                        ],
+                        value=["double_q"],
+                        label="Model-free methods",
+                        show_label=False,
+                    )
+                    with gr.Row():
+                        paper_evaluation_btn = gr.Button(
+                            "Go",
+                            variant="primary",
+                        )
+                        pause_paper_evaluation_btn = gr.Button(
+                            "Pause evaluation",
+                            variant="stop",
+                        )
+                        reset_paper_evaluation_btn = gr.Button("Reset evaluation")
+                with gr.Column(scale=2):
+                    paper_results_out = gr.Markdown(elem_classes=["evaluation-results"])
+
+    model_controls = {
+        "gamma": gamma_slider,
+        "posterior_model": posterior_model_dropdown,
+        "flag_state": flag_state_dropdown,
+        "neighbors_only": neighbors_only_checkbox,
+        "include_wall_states": include_wall_states_checkbox,
+        "reward_prior_std": reward_prior_std_input,
+        "zero_reward_probability": zero_reward_probability_input,
+        "episode_step_limit": episode_timeout_slider,
+        "transition_concentration": tabular_concentration_input,
+        "alpha_shared": pooled_shared_concentration_input,
+        "alpha_specific": pooled_local_concentration_input,
+        "proper_reward_prior": proper_reward_prior_input,
+        "reward_prior_kappa": reward_prior_kappa_input,
+        "big_maze": big_maze_checkbox,
+        "algorithm": algorithm_dropdown,
+        "ucbvi_bonus_scale": ucbvi_bonus_scale_input,
+        "stochastic_reward": stochastic_reward_checkbox,
+        "posterior_samples": posterior_samples_input,
+        "resampling_strategy": resampling_strategy_dropdown,
+        "resampling_threshold": resampling_threshold_input,
+    }
+    model_inputs = [model_controls[field.name] for field in fields(ModelConfig)]
+    session_inputs = model_inputs + [session_state, chart_settings_state]
+    view_outputs = [
+        session_state,
+        combined_out,
+        trajectory_out,
+        status_out,
+        learning_curve_out,
+        movement_heatmap_out,
+        reward_distribution_out,
+    ]
+    concentration_params = [
+        tabular_concentration_input,
+        pooled_shared_concentration_input,
+        pooled_local_concentration_input,
+    ]
+
+    demo.load(
+        fn=with_config(reset_agent),
+        inputs=model_inputs + [chart_settings_state],
+        outputs=view_outputs,
+    )
+    rewind_btn.click(
+        fn=with_config(reset_agent),
+        inputs=model_inputs + [chart_settings_state],
+        outputs=view_outputs,
+    )
+    show_pause = lambda: (gr.Button(visible=False), gr.Button(visible=True))
+    show_train = lambda: (gr.Button(visible=True), gr.Button(visible=False))
+    training_event = play_btn.click(
+        fn=show_pause,
+        outputs=[play_btn, pause_btn],
+        queue=False,
+    ).then(
+        fn=with_config(run_training),
+        inputs=session_inputs,
+        outputs=view_outputs,
+        concurrency_limit=1,
+    )
+    training_event.then(fn=show_train, outputs=[play_btn, pause_btn], queue=False)
+    pause_btn.click(
+        fn=stop_training,
+        inputs=[session_state, chart_settings_state],
+        outputs=view_outputs,
+        cancels=[training_event],
+    ).then(fn=show_train, outputs=[play_btn, pause_btn], queue=False)
+    rollout_event = rollout_btn.click(
+        fn=with_config(run_rollout),
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    episode_timeout_slider.input(
+    fn=lambda timeout: int(timeout),
+    inputs=[episode_timeout_slider],
+    outputs=[episode_timeout_override_state],
+    queue=False,
+    )
+    update_view = with_config(update_flag_state)
+    flag_state_dropdown.change(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    posterior_model_dropdown.change(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    algorithm_family_dropdown.input(
+        fn=_select_algorithm_family,
+        inputs=[algorithm_family_dropdown],
+        outputs=[algorithm_dropdown],
+    )
+    algorithm_dropdown.change(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    algorithm_dropdown.change(
+        fn=_algorithm_display_updates,
+        inputs=[
+            algorithm_dropdown, show_reward_distribution_checkbox,
+            show_movement_heatmap_checkbox,
+        ],
+        outputs=[
+            rollout_btn,
+            expected_return_title,
+            combined_out,
+            trajectory_title,
+            trajectory_out,
+            show_reward_distribution_checkbox,
+            show_movement_heatmap_checkbox,
+            reward_distribution_out,
+            movement_heatmap_out,
+            show_expected_return_checkbox,
+            algorithm_parameter_notes,
+        ],
+    )
+    ucbvi_bonus_scale_input.change(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    stochastic_reward_checkbox.input(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    algorithm_dropdown.change(
+        fn=lambda algorithm, model, proper: (
+            gr.update(visible=algorithm == ALGORITHM_UCBVI),
+            *(gr.update(visible=algorithm == ALGORITHM_PSRL) for _ in range(4)),
+            gr.update(visible=algorithm == ALGORITHM_PSRL and model == "pooled"),
+            gr.update(visible=algorithm == ALGORITHM_PSRL and model == "pooled"),
+            gr.update(visible=algorithm == ALGORITHM_PSRL and bool(proper)),
+            algorithm == ALGORITHM_PSRL and model == "pooled",
+        ),
+        inputs=[algorithm_dropdown, posterior_model_dropdown, proper_reward_prior_input],
+        outputs=[
+            ucbvi_bonus_scale_input,
+            posterior_model_dropdown,
+            tabular_concentration_input,
+            reward_prior_std_input,
+            proper_reward_prior_input,
+            pooled_shared_concentration_input,
+            pooled_local_concentration_input,
+            reward_prior_kappa_input,
+            show_movement_heatmap_checkbox,
+        ],
+    )
+    posterior_method_dropdown.input(
+        fn=_select_posterior_method,
+        inputs=[posterior_method_dropdown],
+        outputs=[
+            posterior_samples_input,
+            resampling_strategy_dropdown,
+            resampling_threshold_input,
+        ],
+    ).then(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    for control in (algorithm_dropdown, resampling_strategy_dropdown):
+        control.change(
+            fn=_posterior_controls_visibility,
+            inputs=[
+                algorithm_dropdown, posterior_method_dropdown,
+                resampling_strategy_dropdown,
+            ],
+            outputs=[
+                posterior_samples_input,
+                resampling_strategy_dropdown,
+                resampling_threshold_input,
+                posterior_method_dropdown,
+            ],
+        )
+    for sampling_control in (
+        posterior_samples_input,
+        resampling_strategy_dropdown,
+        resampling_threshold_input,
+    ):
+        if isinstance(sampling_control, ClippedNumber):
+            for event_name in ("blur", "submit"):
+                _number_commit(sampling_control, event_name).then(
+                    fn=update_view, inputs=session_inputs, outputs=view_outputs,
+                )
+        else:
+            sampling_control.change(
+                fn=update_view, inputs=session_inputs, outputs=view_outputs,
+            )
+    posterior_model_dropdown.change(
+        fn=lambda model: (
+            gr.update(visible=model == "pooled"),
+            gr.update(visible=model == "pooled"),
+            model == "pooled",
+        ),
+        inputs=[posterior_model_dropdown],
+        outputs=[
+            pooled_shared_concentration_input,
+            pooled_local_concentration_input,
+            show_movement_heatmap_checkbox,
+        ],
+    )
+    environment_inputs = [
+        chart_settings_state, environment_dropdown, river_n_states_slider,
+        river_p_right_input, river_reward_left_input, river_reward_right_input,
+        river_mode_radio, river_any_successor_checkbox,
+    ]
+    environment_outputs = [
+        river_swim_group, big_maze_checkbox, stochastic_reward_checkbox,
+        neighbors_only_checkbox, include_wall_states_checkbox, flag_state_dropdown,
+        episode_timeout_slider,
+    ]
+    environment_select_event = environment_dropdown.input(
+        fn=environment_default_gamma,
+        inputs=[environment_dropdown, big_maze_checkbox],
+        outputs=[gamma_slider],
+    )
+    for environment_control, event_name in (
+        (environment_dropdown, "input"),
+        (river_n_states_slider, "release"),
+        (river_p_right_input, "blur"),
+        (river_p_right_input, "submit"),
+        (river_reward_left_input, "blur"),
+        (river_reward_left_input, "submit"),
+        (river_reward_right_input, "blur"),
+        (river_reward_right_input, "submit"),
+        (river_mode_radio, "input"),
+        (river_any_successor_checkbox, "input"),
+    ):
+        if environment_control is environment_dropdown:
+            register_event = environment_select_event.then
+        elif isinstance(environment_control, ClippedNumber):
+            register_event = _number_commit(environment_control, event_name).then
+        else:
+            register_event = getattr(environment_control, event_name)
+        environment_update_event = register_event(
+            fn=set_environment,
+            inputs=environment_inputs,
+            outputs=environment_outputs,
+        ).then(
+            fn=update_episode_timeout_default,
+            inputs=[
+                environment_dropdown, river_n_states_slider, river_mode_radio,
+                episode_timeout_override_state,
+            ],
+            outputs=[episode_timeout_slider],
+        ).then(
+            fn=_update_learning_curve_title,
+            inputs=[big_maze_checkbox, chart_settings_state],
+            outputs=[learning_curve_title, learning_curve_out],
+        ).then(
+            fn=update_view,
+            inputs=session_inputs,
+            outputs=view_outputs,
+        )
+        if environment_control is environment_dropdown:
+            environment_select_event = environment_update_event
+    neighbors_only_checkbox.input(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    big_maze_select_event = big_maze_checkbox.input(
+        fn=with_config(select_big_maze),
+        inputs=model_inputs + [
+            session_state, standard_reward_prior_std_state,
+            chart_settings_state,
+        ],
+        outputs=view_outputs + [
+            neighbors_only_checkbox, flag_state_dropdown, gamma_slider,
+            reward_prior_std_input, standard_reward_prior_std_state, stochastic_reward_checkbox,
+        ],
+    )
+    big_maze_checkbox.change(
+        fn=_update_learning_curve_title,
+        inputs=[big_maze_checkbox, chart_settings_state],
+        outputs=[learning_curve_title, learning_curve_out],
+    )
+    include_wall_states_checkbox.change(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    proper_reward_prior_input.input(
+        fn=with_config(select_reward_prior),
+        inputs=session_inputs,
+        outputs=view_outputs + [reward_prior_std_input, reward_prior_kappa_input],
+    )
+    proper_reward_prior_input.change(
+        fn=lambda proper: gr.update(visible=bool(proper)),
+        inputs=[proper_reward_prior_input],
+        outputs=[reward_prior_kappa_input],
+    )
+    episode_timeout_slider.change(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    )
+    for model_input in (
+        reward_prior_std_input, reward_prior_kappa_input, *concentration_params,
+    ):
+        for event_name in ("blur", "submit"):
+            _number_commit(model_input, event_name).then(
+                fn=update_view, inputs=session_inputs, outputs=view_outputs,
+            )
+    show_reward_distribution_checkbox.change(
+        fn=set_reward_chart_visibility,
+        inputs=[show_reward_distribution_checkbox, chart_settings_state, session_state],
+        outputs=[reward_distribution_out],
+    )
+    show_movement_heatmap_checkbox.change(
+        fn=set_movement_chart_visibility,
+        inputs=[show_movement_heatmap_checkbox, chart_settings_state, session_state],
+        outputs=[movement_heatmap_out],
+    )
+    show_expected_return_checkbox.change(
+        fn=set_expected_chart_visibility,
+        inputs=[show_expected_return_checkbox, chart_settings_state, session_state, flag_state_dropdown],
+        outputs=[expected_return_column, combined_out],
+    )
+    show_trajectory_checkbox.change(
+        fn=set_trajectory_chart_visibility,
+        inputs=[show_trajectory_checkbox, chart_settings_state, session_state, flag_state_dropdown],
+        outputs=[trajectory_column, trajectory_out],
+    )
+    for event_name in ("blur", "submit"):
+        _number_commit(chart_interval_input, event_name).then(
+            fn=set_chart_interval,
+            inputs=[chart_interval_input, chart_settings_state],
+            outputs=[],
+        )
+    for control in (
+        river_n_states_slider, episode_timeout_slider, gamma_slider,
+        zero_reward_probability_input, paper_run_count_slider,
+    ):
+        control.release(fn=lambda value: value, inputs=[control], outputs=[control])
+    paper_controls = {
+        "gamma": gamma_slider,
+        "neighbors_only": neighbors_only_checkbox,
+        "include_wall_states": include_wall_states_checkbox,
+        "reward_prior_std": reward_prior_std_input,
+        "zero_reward_probability": zero_reward_probability_input,
+        "episode_step_limit": episode_timeout_slider,
+        "run_count": paper_run_count_slider,
+        "transition_concentration": tabular_concentration_input,
+        "alpha_shared": pooled_shared_concentration_input,
+        "alpha_specific": pooled_local_concentration_input,
+        "proper_reward_prior": proper_reward_prior_input,
+        "reward_prior_kappa": reward_prior_kappa_input,
+        "big_maze": big_maze_checkbox,
+        "stochastic_reward": stochastic_reward_checkbox,
+        "psrl_enabled": paper_psrl_checkbox,
+        "psrl_models": paper_psrl_models_group,
+        "boss_enabled": paper_boss_checkbox,
+        "boss_models": paper_boss_models_group,
+        "ucbvi_enabled": paper_ucbvi_checkbox,
+        "ucbvi_models": paper_ucbvi_models_group,
+        "rmax_enabled": paper_rmax_checkbox,
+        "model_free": paper_model_free_group,
+        "chart_settings": chart_settings_state,
+    }
+    for parent, children in (
+        (paper_psrl_checkbox, paper_psrl_options),
+        (paper_boss_checkbox, paper_boss_options),
+        (paper_ucbvi_checkbox, paper_ucbvi_models_group),
+    ):
+        parent.change(
+            fn=lambda enabled: gr.update(visible=enabled),
+            inputs=[parent],
+            outputs=[children],
+        )
+    paper_inputs = list(paper_controls.values())
+    _reset_paper_evaluation, _run_paper_evaluation = _paper_evaluation_callbacks(
+        tuple(paper_controls)
+    )
+    demo.load(
+        fn=_reset_paper_evaluation,
+        inputs=paper_inputs,
+        outputs=[paper_evaluation_state, paper_results_out],
+    )
+    paper_evaluation_event = paper_evaluation_btn.click(
+        fn=_run_paper_evaluation,
+        inputs=paper_inputs + [paper_evaluation_state],
+        outputs=[paper_evaluation_state, paper_results_out],
+        concurrency_limit=1,
+    )
+    pause_paper_evaluation_btn.click(
+        fn=stop_paper_evaluation,
+        inputs=[paper_evaluation_state],
+        outputs=[paper_evaluation_state, paper_results_out],
+        cancels=[paper_evaluation_event],
+    )
+    reset_paper_evaluation_btn.click(
+        fn=_reset_paper_evaluation,
+        inputs=paper_inputs,
+        outputs=[paper_evaluation_state, paper_results_out],
+    )
+    environment_select_event.then(
+        fn=_reset_paper_evaluation,
+        inputs=paper_inputs,
+        outputs=[paper_evaluation_state, paper_results_out],
+        cancels=[paper_evaluation_event],
+    )
+    big_maze_select_event.then(
+        fn=_update_paper_run_count,
+        inputs=[big_maze_checkbox, paper_run_count_slider, standard_paper_run_count_state],
+        outputs=[paper_run_count_slider, standard_paper_run_count_state],
+        cancels=[paper_evaluation_event],
+    ).then(
+        fn=_reset_paper_evaluation,
+        inputs=paper_inputs,
+        outputs=[paper_evaluation_state, paper_results_out],
+    )
+    replicate_strens_btn.click(
+        fn=_replicate_strens_settings,
+        inputs=[chart_settings_state, *environment_inputs[2:]],
+        outputs=list(dict.fromkeys([
+            *model_inputs, *environment_outputs,
+            environment_dropdown, algorithm_family_dropdown, posterior_method_dropdown,
+            episode_timeout_override_state, standard_reward_prior_std_state,
+            paper_run_count_slider, standard_paper_run_count_state, play_btn, pause_btn,
+        ])),
+        cancels=[training_event, rollout_event, paper_evaluation_event],
+        queue=False,
+    ).then(
+        fn=_update_learning_curve_title,
+        inputs=[big_maze_checkbox, chart_settings_state],
+        outputs=[learning_curve_title, learning_curve_out],
+    ).then(
+        fn=with_config(reset_agent),
+        inputs=model_inputs + [chart_settings_state],
+        outputs=view_outputs,
+    ).then(
+        fn=_reset_paper_evaluation,
+        inputs=paper_inputs,
+        outputs=[paper_evaluation_state, paper_results_out],
+    )
+    reset_input_types = (
+        gr.Checkbox, gr.CheckboxGroup, gr.Dropdown, gr.Number,
+        gr.Radio, gr.Slider, gr.Textbox,
+    )
+    reset_all_controls = list(dict.fromkeys([
+        *(
+            control for control in demo.blocks.values()
+            if isinstance(control, (*reset_input_types, gr.State, gr.Accordion))
+        ),
+        *view_outputs, paper_results_out,
+        expected_return_title, trajectory_title, learning_curve_title, algorithm_parameter_notes,
+        river_swim_group, expected_return_column, trajectory_column,
+        paper_psrl_options, paper_boss_options, play_btn, pause_btn, rollout_btn,
+    ]))
+    _reset_all_defaults = {}
+    for control in reset_all_controls:
+        if isinstance(control, gr.State):
+            _reset_all_defaults[control] = deepcopy(control.value)
+        else:
+            config = control.get_config()
+            properties = {
+                name: config[name]
+                for name in ("value", "visible", "interactive", "choices", "label", "open")
+                if name in config
+            }
+            if isinstance(control, reset_input_types):
+                properties["interactive"] = control.interactive is not False
+            _reset_all_defaults[control] = deepcopy(gr.update(**properties))
+    reset_all_btn.click(
+        fn=_reset_all_settings,
+        outputs=reset_all_controls,
+        cancels=[training_event, rollout_event, paper_evaluation_event],
+        queue=False,
+    ).then(
+        fn=with_config(reset_agent),
+        inputs=model_inputs + [chart_settings_state],
+        outputs=view_outputs,
+    ).then(
+        fn=_reset_paper_evaluation,
+        inputs=paper_inputs,
+        outputs=[paper_evaluation_state, paper_results_out],
+    )

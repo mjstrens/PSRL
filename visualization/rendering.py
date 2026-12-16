@@ -1,13 +1,15 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from collections.abc import Callable
 import math
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from bayesian_dp import StrensBayesianDP
-from environment import DeardenMazeEnv
-from pooled_mdp import PooledStrensBayesianDP
+from algorithms.bayesian_dp import StrensBayesianDP
+from algorithms.modelfree import ModelFreeAgent
+from environments.dearden_maze import DeardenMazeEnv
+from environments.protocol import Environment
+from algorithms.pooled_mdp import PooledStrensBayesianDP
 
 MAX_DISPLAYED_TRAJECTORIES = 20
 MOST_VISITED_FLAG_STATES = -1
@@ -16,7 +18,7 @@ LEARNING_CURVE_WINDOW = 50
 REWARD_RATE_STEPS = 30
 
 
-def reward_rate_steps_for(env) -> int:
+def reward_rate_steps_for(env: Environment) -> int:
     """Window for reward-per-steps reporting; RiverSwim scales it with its size."""
     return getattr(env, "reward_rate_steps", REWARD_RATE_STEPS * env.scale)
 
@@ -214,7 +216,7 @@ def _draw_action_arrow(
         fill=color,
     )
 
-def _draw_start_goal_icons(draw: ImageDraw.ImageDraw, env: DeardenMazeEnv, cell_px: int):
+def _draw_start_goal_icons(draw: ImageDraw.ImageDraw, env: Environment, cell_px: int):
     font = _load_font(cell_px)
     radius = cell_px * 0.16
     for position, label in ((env.start, "S"), (env.goal, "G")):
@@ -237,7 +239,7 @@ def _draw_start_goal_icons(draw: ImageDraw.ImageDraw, env: DeardenMazeEnv, cell_
 
 def _draw_flag_icons(
     draw: ImageDraw.ImageDraw,
-    env: DeardenMazeEnv,
+    env: Environment,
     cell_px: int,
     flag_state: int | np.ndarray,
 ):
@@ -269,7 +271,7 @@ def _draw_flag_icons(
         )
 
 def render_combined_view(
-    env: DeardenMazeEnv,
+    env: Environment,
     val_grid: np.ndarray,
     policy_grid: np.ndarray,
     cmap_name: str = "viridis",
@@ -358,7 +360,7 @@ def render_combined_view(
     return np.asarray(img, dtype=np.uint8)
 
 def render_trajectory_history(
-    env: DeardenMazeEnv,
+    env: Environment,
     trajectories: list[dict],
     value_grid: np.ndarray | None = None,
     cmap_name: str = "viridis",
@@ -745,11 +747,11 @@ def _planar(vector) -> tuple[int, int]:
     return (0, int(vector[0])) if len(vector) == 1 else (int(vector[0]), int(vector[1]))
 
 
-def _row_deltas(env) -> tuple[int, ...]:
+def _row_deltas(env: Environment) -> tuple[int, ...]:
     return (0,) if env.state_space.n_dimensions == 1 else (-1, 0, 1)
 
 
-def _action_names(env) -> tuple[str, ...]:
+def _action_names(env: Environment) -> tuple[str, ...]:
     return tuple(name.capitalize() for name in getattr(env, "ACTION_LABELS", ())) or (
         "Up", "Down", "Left", "Right",
     )
@@ -1112,8 +1114,12 @@ def _render_current_charts(
         return None, None, learning_curve
 
     agent = session["agent"]
-    mdp_model = agent.posterior_mean_mdp()
-    value_table, q_table = agent.solve_dp(*mdp_model)
+    if isinstance(agent, ModelFreeAgent):
+        mdp_model = ModelFreeAgent.sample_mdp(agent)
+        value_table, q_table = agent.optimistic_values()
+    else:
+        mdp_model = agent.posterior_mean_mdp()
+        value_table, q_table = agent.solve_dp(*mdp_model)
     session["current_value_table"] = value_table
     session["current_q_table"] = q_table
     if flag_state == MOST_VISITED_FLAG_STATES:
@@ -1157,7 +1163,7 @@ def _render_current_charts(
     return combined_img, trajectory_img, learning_curve
 
 
-def _arrow_policy(env, policy_grid: np.ndarray) -> np.ndarray:
+def _arrow_policy(env: Environment, policy_grid: np.ndarray) -> np.ndarray:
     """Map non-maze actions (RiverSwim left/right) onto the maze arrow codes."""
     if not hasattr(env, "grid_state"):
         return policy_grid
@@ -1167,7 +1173,7 @@ def _arrow_policy(env, policy_grid: np.ndarray) -> np.ndarray:
     return mapped
 
 
-def _grid_trajectories(env, trajectories: list[dict]) -> list[dict]:
+def _grid_trajectories(env: Environment, trajectories: list[dict]) -> list[dict]:
     if not hasattr(env, "grid_state"):
         return trajectories
     return [

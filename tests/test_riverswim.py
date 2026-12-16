@@ -2,15 +2,17 @@ import unittest
 
 import numpy as np
 
-from callbacks import ChartSettings, _algorithm_settings_changed, set_environment
-from paper_evaluation import reset_paper_evaluation
-from rendering import _render_current_charts
-from riverswim import RiverSwimEnv
-from training import (
-    ENVIRONMENT_RIVERSWIM,
-    _advance_training_step,
-    init_session,
+from ui.callbacks import (
+    ChartSettings,
+    _algorithm_settings_changed,
+    set_environment,
+    update_episode_timeout_default,
 )
+from evaluation.paper_evaluation import reset_paper_evaluation
+from visualization.rendering import _render_current_charts
+from environments.riverswim import RiverSwimEnv
+from training.loop import _advance_training_step
+from training.session import ENVIRONMENT_DEARDEN, ENVIRONMENT_RIVERSWIM, init_session
 
 
 class RiverSwimTests(unittest.TestCase):
@@ -60,7 +62,7 @@ class RiverSwimTests(unittest.TestCase):
     def test_run_wrapper_is_a_generator_function(self):
         import inspect
 
-        import app
+        from ui import layout as app
 
         self.assertTrue(inspect.isgeneratorfunction(app._run_paper_evaluation))
 
@@ -70,25 +72,56 @@ class RiverSwimTests(unittest.TestCase):
             RiverSwimEnv(n_states=5, neighbors_only=True).successors[2][0], (1, 2, 3)
         )
 
-    def test_episodic_mode_timeout(self):
+    def test_episodic_mode_uses_configured_timeout(self):
         for n_states, expected in ((6, 20), (10, 28)):
             session = init_session(
                 0.95, environment=ENVIRONMENT_RIVERSWIM,
+                episode_step_limit=expected,
                 river_swim={"n_states": n_states, "episodic": True},
             )
             self.assertEqual(session["episode_step_limit"], expected)
             self.assertFalse(session["continuing"])
+
+        no_timeout = init_session(
+            0.95, environment=ENVIRONMENT_RIVERSWIM,
+            river_swim={"n_states": 10, "episodic": True},
+        )
+        self.assertEqual(no_timeout["episode_step_limit"], 0)
+
         session = init_session(
             0.95, environment=ENVIRONMENT_RIVERSWIM, river_swim={"n_states": 10},
         )
         self.assertTrue(session["continuing"])
 
+    def test_episodic_timeout_default_tracks_states_until_overridden(self):
+        for n_states, expected in ((6, 20), (10, 28)):
+            update = update_episode_timeout_default(
+                ENVIRONMENT_RIVERSWIM, n_states, "Episodic", None,
+            )
+            self.assertEqual(update["value"], expected)
+
+        overridden = update_episode_timeout_default(
+            ENVIRONMENT_RIVERSWIM, 10, "Episodic", 12,
+        )
+        self.assertNotIn("value", overridden)
+        continuing = update_episode_timeout_default(
+            ENVIRONMENT_RIVERSWIM, 10, "Continuing", 12,
+        )
+        self.assertEqual(continuing["value"], 0)
+
     def test_environment_selection_and_evaluation(self):
         settings = ChartSettings()
-        set_environment(settings, ENVIRONMENT_RIVERSWIM, 5, 0.3, 0.01, 2.0)
+        continuing = set_environment(settings, ENVIRONMENT_RIVERSWIM, 5, 0.3, 0.01, 2.0)
         self.assertEqual(settings.river_swim["n_states"], 5)
+        self.assertFalse(continuing[-1]["visible"])
         session = init_session(0.9)
         self.assertTrue(_algorithm_settings_changed(session, "psrl", 0.0, None, settings))
+        episodic = set_environment(
+            settings, ENVIRONMENT_RIVERSWIM, 5, 0.3, 0.01, 2.0, river_mode="Episodic",
+        )
+        self.assertTrue(episodic[-1]["visible"])
+        dearden = set_environment(settings, ENVIRONMENT_DEARDEN, 5, 0.3, 0.01, 2.0)
+        self.assertTrue(dearden[-1]["visible"])
 
         evaluation, report = reset_paper_evaluation(
             0.9, True, False, 0.01, 0.0, 0, 1, river_swim={"n_states": 4},
