@@ -16,6 +16,7 @@ from planning.value_iteration import DP_MAX_ITERATIONS, DP_TOLERANCE
 from training.loop import _average_episode_duration_statistics, _advance_training_step
 from training.session import (
     BIG_MAZE_DEFAULT_REWARD_PRIOR_STD,
+    AUTO_COUNT,
     DEFAULT_BOSS_POSTERIOR_SAMPLES,
     DEFAULT_POSTERIOR_SAMPLES,
     DEFAULT_RESAMPLING_THRESHOLD,
@@ -24,6 +25,7 @@ from training.session import (
     DEFAULT_TRAINING_STOCHASTIC_REWARD,
     ENVIRONMENT_DEARDEN,
     ENVIRONMENT_RIVERSWIM,
+    RESAMPLING_BOSS_ORIGINAL,
     RESAMPLING_COUNT_THRESHOLD,
     RESAMPLING_FIXED_INTERVAL,
     environment_default_gamma,
@@ -506,9 +508,9 @@ def reset_paper_evaluation(
     posterior_samples: int = DEFAULT_POSTERIOR_SAMPLES,
     resampling_strategy: str = RESAMPLING_FIXED_INTERVAL,
     resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
-    boss_posterior_samples: int = DEFAULT_BOSS_POSTERIOR_SAMPLES,
-    boss_resampling_strategy: str = RESAMPLING_COUNT_THRESHOLD,
-    boss_resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
+    boss_posterior_samples: int = AUTO_COUNT,
+    boss_resampling_strategy: str = RESAMPLING_BOSS_ORIGINAL,
+    boss_resampling_threshold: int = AUTO_COUNT,
 ):
     models = _normalize_models(models)
     posterior_samples, resampling_strategy, resampling_threshold = (
@@ -526,9 +528,9 @@ def reset_paper_evaluation(
         )
     )
     if not any(model in BOSS_MODELS for model in models):
-        boss_posterior_samples = DEFAULT_BOSS_POSTERIOR_SAMPLES
-        boss_resampling_strategy = RESAMPLING_COUNT_THRESHOLD
-        boss_resampling_threshold = DEFAULT_RESAMPLING_THRESHOLD
+        boss_posterior_samples = AUTO_COUNT
+        boss_resampling_strategy = RESAMPLING_BOSS_ORIGINAL
+        boss_resampling_threshold = AUTO_COUNT
     stochastic_reward = big_maze if stochastic_reward is None else bool(stochastic_reward)
     for name, value in (
         ("transition_concentration", transition_concentration),
@@ -629,9 +631,9 @@ def run_paper_evaluation(
     posterior_samples: int = DEFAULT_POSTERIOR_SAMPLES,
     resampling_strategy: str = RESAMPLING_FIXED_INTERVAL,
     resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
-    boss_posterior_samples: int = DEFAULT_BOSS_POSTERIOR_SAMPLES,
-    boss_resampling_strategy: str = RESAMPLING_COUNT_THRESHOLD,
-    boss_resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
+    boss_posterior_samples: int = AUTO_COUNT,
+    boss_resampling_strategy: str = RESAMPLING_BOSS_ORIGINAL,
+    boss_resampling_threshold: int = AUTO_COUNT,
 ):
     models = _normalize_models(models)
     posterior_samples, resampling_strategy, resampling_threshold = (
@@ -649,9 +651,9 @@ def run_paper_evaluation(
         )
     )
     if not any(model in BOSS_MODELS for model in models):
-        boss_posterior_samples = DEFAULT_BOSS_POSTERIOR_SAMPLES
-        boss_resampling_strategy = RESAMPLING_COUNT_THRESHOLD
-        boss_resampling_threshold = DEFAULT_RESAMPLING_THRESHOLD
+        boss_posterior_samples = AUTO_COUNT
+        boss_resampling_strategy = RESAMPLING_BOSS_ORIGINAL
+        boss_resampling_threshold = AUTO_COUNT
     stochastic_reward = big_maze if stochastic_reward is None else bool(stochastic_reward)
     config = {
         "gamma": float(gamma),
@@ -691,9 +693,9 @@ def run_paper_evaluation(
         previous_config.setdefault(
             "resampling_threshold", DEFAULT_RESAMPLING_THRESHOLD
         )
-        previous_config.setdefault("boss_posterior_samples", DEFAULT_BOSS_POSTERIOR_SAMPLES)
+        previous_config.setdefault("boss_posterior_samples", AUTO_COUNT)
         previous_config.setdefault("boss_resampling_strategy", RESAMPLING_COUNT_THRESHOLD)
-        previous_config.setdefault("boss_resampling_threshold", DEFAULT_RESAMPLING_THRESHOLD)
+        previous_config.setdefault("boss_resampling_threshold", AUTO_COUNT)
     if previous_config != config:
         evaluation, _ = reset_paper_evaluation(
             gamma,

@@ -13,6 +13,7 @@ from training.session import (
     ENVIRONMENT_RIVERSWIM,
     HYPOTHESIS_RESAMPLE_INTERVAL,
     Q_VALUE_NOISE_STD,
+    RESAMPLING_BOSS_ORIGINAL,
     RESAMPLING_COUNT_THRESHOLD,
     RESAMPLING_FIXED_INTERVAL,
     make_river_swim,
@@ -105,6 +106,8 @@ def hypothesis_rollout(
         state = rollout_env.pos
         if q_table is None:
             resample = True
+        elif resampling_strategy == RESAMPLING_BOSS_ORIGINAL:
+            resample = False  # rollouts do not learn, so no pair becomes known
         elif resampling_strategy == RESAMPLING_COUNT_THRESHOLD:
             resample = bool(np.any(visits_since_resample >= resampling_threshold))
         else:
@@ -196,8 +199,9 @@ def _advance_training_step(session: dict) -> dict:
     )
     if q_table is None:
         resample = True
+    elif resampling_strategy == RESAMPLING_BOSS_ORIGINAL:
+        resample = bool(session.get("boss_resample_pending", False))
     elif resampling_strategy == RESAMPLING_COUNT_THRESHOLD:
-        # Track new observations since the last posterior set was sampled.
         baseline = session.get(
             "resampling_count_baseline", np.zeros_like(agent.r_counts)
         )
@@ -217,6 +221,7 @@ def _advance_training_step(session: dict) -> dict:
         session["training_sampled_rewards"] = r_model
         if resampling_strategy == RESAMPLING_COUNT_THRESHOLD:
             session["resampling_count_baseline"] = agent.r_counts.copy()
+        session["boss_resample_pending"] = False
         steps_since_hypothesis = 0
 
     state_index = env.pos_to_idx(state)
@@ -228,7 +233,20 @@ def _advance_training_step(session: dict) -> dict:
     expected_reward = float(env.last_expected_reward)
     session["episode_reward_sum"] = session.get("episode_reward_sum", 0.0) + reward
     session["episode_expected_sum"] = session.get("episode_expected_sum", 0.0) + expected_reward
-    agent.update_model(state, action, next_state, reward, goal_reached)
+    if resampling_strategy == RESAMPLING_BOSS_ORIGINAL:
+        # BOSS as published: a pair's posterior is frozen once it has B observations,
+        # and the sampled model set is redrawn only when a pair becomes known.
+        threshold = session.get("resampling_threshold", DEFAULT_RESAMPLING_THRESHOLD)
+        if agent.r_counts[state_index, action] >= threshold:
+            session["boss_ignored_observations"] = (
+                session.get("boss_ignored_observations", 0) + 1
+            )
+        else:
+            agent.update_model(state, action, next_state, reward, goal_reached)
+            if agent.r_counts[state_index, action] >= threshold:
+                session["boss_resample_pending"] = True
+    else:
+        agent.update_model(state, action, next_state, reward, goal_reached)
 
     completed_episode = False
     completed_episode_steps = 0

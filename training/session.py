@@ -23,7 +23,9 @@ DEFAULT_POSTERIOR_SAMPLES = 1
 DEFAULT_BOSS_POSTERIOR_SAMPLES = 5
 RESAMPLING_FIXED_INTERVAL = "fixed_interval"
 RESAMPLING_COUNT_THRESHOLD = "count_threshold"
+RESAMPLING_BOSS_ORIGINAL = "boss_original"
 DEFAULT_RESAMPLING_THRESHOLD = 10
+AUTO_COUNT = 0  # K or B left at 0: Count + Freeze (BOSS) uses 2 + states + actions
 Q_VALUE_NOISE_STD = 1e-6
 ALGORITHM_PSRL = "psrl"
 ALGORITHM_UCBVI = "ucbvi"
@@ -56,8 +58,14 @@ def posterior_sampling_variant_name(
     posterior_samples: int,
     resampling_strategy: str,
 ) -> str:
+    if resampling_strategy == RESAMPLING_BOSS_ORIGINAL:
+        return "BOSS" if posterior_samples > 1 else "BOSS (K=1)"
     if resampling_strategy == RESAMPLING_COUNT_THRESHOLD:
-        return "BOSS" if posterior_samples > 1 else "PSRL with BOSS resampling"
+        return (
+            "Multi-sample PSRL with count trigger"
+            if posterior_samples > 1
+            else "PSRL with count trigger"
+        )
     return (
         "Strens PSRL"
         if posterior_samples == 1
@@ -70,19 +78,39 @@ def validate_resampling_options(
     resampling_strategy: str,
     resampling_threshold: int,
 ) -> tuple[int, str, int]:
-    if int(posterior_samples) != posterior_samples or posterior_samples < 1:
+    if (
+        int(posterior_samples) != posterior_samples
+        or posterior_samples < AUTO_COUNT
+    ):
         raise ValueError("posterior_samples must be a positive integer.")
     if resampling_strategy not in (
         RESAMPLING_FIXED_INTERVAL,
         RESAMPLING_COUNT_THRESHOLD,
+        RESAMPLING_BOSS_ORIGINAL,
     ):
         raise ValueError(f"Unknown resampling strategy: {resampling_strategy}")
     if (
         int(resampling_threshold) != resampling_threshold
-        or resampling_threshold < 1
+        or resampling_threshold < AUTO_COUNT
     ):
         raise ValueError("resampling_threshold must be a positive integer.")
     return int(posterior_samples), resampling_strategy, int(resampling_threshold)
+
+
+def resolve_resampling_counts(
+    env,
+    posterior_samples: int,
+    resampling_strategy: str,
+    resampling_threshold: int,
+) -> tuple[int, int]:
+    """Replace AUTO_COUNT placeholders; only Count + Freeze scales with the problem."""
+    auto = 2 + env.n_states + env.act_dim
+    boss = resampling_strategy == RESAMPLING_BOSS_ORIGINAL
+    if posterior_samples == AUTO_COUNT:
+        posterior_samples = auto if boss else DEFAULT_BOSS_POSTERIOR_SAMPLES
+    if resampling_threshold == AUTO_COUNT:
+        resampling_threshold = auto if boss else DEFAULT_RESAMPLING_THRESHOLD
+    return posterior_samples, resampling_threshold
 
 
 def make_river_swim(params: dict | None, seed: int) -> RiverSwimEnv:
@@ -182,6 +210,10 @@ def init_session(
     else:
         raise ValueError(f"Unknown posterior model: {posterior_model}")
     env.reset()
+    resampling_setting = (posterior_samples, resampling_threshold)
+    posterior_samples, resampling_threshold = resolve_resampling_counts(
+        env, posterior_samples, resampling_strategy, resampling_threshold
+    )
     return {
         "env": env,
         "agent": agent,
@@ -201,6 +233,7 @@ def init_session(
         "posterior_samples": posterior_samples,
         "resampling_strategy": resampling_strategy,
         "resampling_threshold": resampling_threshold,
+        "resampling_setting": resampling_setting,
         "resampling_count_baseline": agent.r_counts.copy(),
         "transition_concentration": float(transition_concentration),
         "alpha_shared": float(alpha_shared),

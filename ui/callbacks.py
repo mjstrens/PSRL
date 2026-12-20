@@ -30,7 +30,6 @@ from training.session import (
     DEFAULT_RESAMPLING_THRESHOLD,
     ENVIRONMENT_DEARDEN,
     ENVIRONMENT_RIVERSWIM,
-    RESAMPLING_COUNT_THRESHOLD,
     RESAMPLING_FIXED_INTERVAL,
     environment_default_gamma,
     init_session,
@@ -137,16 +136,25 @@ def _session_needs_reset(
         or (
             config.algorithm == ALGORITHM_PSRL
             and (
-                session.get("posterior_samples", DEFAULT_POSTERIOR_SAMPLES)
-                != int(config.posterior_samples)
+                session.get(
+                    "resampling_setting",
+                    (
+                        session.get("posterior_samples", DEFAULT_POSTERIOR_SAMPLES),
+                        session.get("resampling_threshold", DEFAULT_RESAMPLING_THRESHOLD),
+                    ),
+                )[0] != int(config.posterior_samples)
                 or session.get(
                     "resampling_strategy", RESAMPLING_FIXED_INTERVAL
                 ) != config.resampling_strategy
                 or (
-                    config.resampling_strategy == RESAMPLING_COUNT_THRESHOLD
+                    config.resampling_strategy != RESAMPLING_FIXED_INTERVAL
                     and session.get(
-                        "resampling_threshold", DEFAULT_RESAMPLING_THRESHOLD
-                    ) != int(config.resampling_threshold)
+                        "resampling_setting",
+                        (
+                            session.get("posterior_samples", DEFAULT_POSTERIOR_SAMPLES),
+                            session.get("resampling_threshold", DEFAULT_RESAMPLING_THRESHOLD),
+                        ),
+                    )[1] != int(config.resampling_threshold)
                 )
             )
         )
@@ -154,6 +162,13 @@ def _session_needs_reset(
             "episode_step_limit_setting",
             session.get("episode_step_limit", DEFAULT_EPISODE_STEP_LIMIT),
         ) != int(config.episode_step_limit)
+    )
+
+
+def _observed_transitions(session: dict) -> int:
+    # BOSS skips model updates for known pairs; count those transitions too.
+    return int(np.sum(session["agent"].r_counts)) + int(
+        session.get("boss_ignored_observations", 0)
     )
 
 
@@ -349,11 +364,11 @@ def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None
     algorithm_name = ALGORITHM_LABELS[config.algorithm]
     if config.algorithm == ALGORITHM_PSRL:
         algorithm_name = posterior_sampling_variant_name(
-            int(config.posterior_samples), config.resampling_strategy
+            new_session["posterior_samples"], config.resampling_strategy
         )
-        algorithm_name += f" (K={int(config.posterior_samples)}"
-        if config.resampling_strategy == RESAMPLING_COUNT_THRESHOLD:
-            algorithm_name += f", B={int(config.resampling_threshold)}"
+        algorithm_name += f" (K={new_session['posterior_samples']}"
+        if config.resampling_strategy != RESAMPLING_FIXED_INTERVAL:
+            algorithm_name += f", B={new_session['resampling_threshold']}"
         algorithm_name += ")"
     status = (
         f"Reset to {environment_text} using {algorithm_name}"
@@ -401,7 +416,7 @@ def run_training(
             step_result = _advance_training_step(session)
             if step_result["episode_complete"]:
                 session["reward_hypothesis_rewards"] = session["training_sampled_rewards"]
-                total_observations = int(np.sum(session["agent"].r_counts))
+                total_observations = _observed_transitions(session)
                 episode_count = len(session["episode_returns"])
                 refresh = chart_settings is None or episode_count % chart_settings.interval == 0
                 if refresh:
@@ -452,7 +467,7 @@ def stop_training(session: dict | None, chart_settings: ChartSettings | None = N
         )
 
     with _chart_lock(chart_settings):
-        total_observations = int(np.sum(session["agent"].r_counts))
+        total_observations = _observed_transitions(session)
         status = (
             f"Training paused at step {session['total_steps']:,} | "
             f"Episode progress: {session['episode_steps']}/"

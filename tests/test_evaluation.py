@@ -5,7 +5,11 @@ from evaluation.paper_evaluation import (
     PAPER_MODELS, _paper_results_report, reset_paper_evaluation, run_paper_evaluation,
     stop_paper_evaluation,
 )
-from training.session import RESAMPLING_COUNT_THRESHOLD, RESAMPLING_FIXED_INTERVAL, init_session
+from training.session import (
+    RESAMPLING_BOSS_ORIGINAL,
+    RESAMPLING_FIXED_INTERVAL,
+    init_session,
+)
 
 
 class PaperEvaluationTests(unittest.TestCase):
@@ -236,9 +240,9 @@ class PaperEvaluationTests(unittest.TestCase):
         ))
         self.assertEqual(config["posterior_samples"], 1)
         self.assertEqual(config["resampling_strategy"], RESAMPLING_FIXED_INTERVAL)
-        self.assertEqual(config["boss_posterior_samples"], 5)
-        self.assertEqual(config["boss_resampling_strategy"], RESAMPLING_COUNT_THRESHOLD)
-        self.assertEqual(config["boss_resampling_threshold"], 10)
+        self.assertEqual(config["boss_posterior_samples"], 0)
+        self.assertEqual(config["boss_resampling_strategy"], RESAMPLING_BOSS_ORIGINAL)
+        self.assertEqual(config["boss_resampling_threshold"], 0)
         values.update(psrl_enabled=False, ucbvi_enabled=False)
         self.assertEqual(reset()["config"]["models"], ("boss_tabular", "boss_pooled"))
         for parent, children in (
@@ -290,7 +294,7 @@ class PaperEvaluationTests(unittest.TestCase):
                 boss = session["posterior_samples"] == 3
                 self.assertEqual(
                     session["resampling_strategy"],
-                    RESAMPLING_COUNT_THRESHOLD if boss else RESAMPLING_FIXED_INTERVAL,
+                    RESAMPLING_BOSS_ORIGINAL if boss else RESAMPLING_FIXED_INTERVAL,
                 )
                 if boss:
                     self.assertEqual(session["resampling_threshold"], 4)
@@ -364,7 +368,11 @@ class PaperEvaluationTests(unittest.TestCase):
         self.assertEqual(len(created), 6)
         for session in created:
             self.assertEqual(session["total_steps"], 12)
-            self.assertEqual(int(session["agent"].r_counts.sum()), 12)
+            self.assertEqual(
+                int(session["agent"].r_counts.sum())
+                + session.get("boss_ignored_observations", 0),
+                12,
+            )
             self.assertEqual(
                 session["hypothesis_q_table"].shape,
                 (4, 2 * session["posterior_samples"]),
@@ -375,7 +383,7 @@ class PaperEvaluationTests(unittest.TestCase):
         options = {
             "models": ["tabular"],
             "posterior_samples": 2,
-            "resampling_strategy": RESAMPLING_COUNT_THRESHOLD,
+            "resampling_strategy": RESAMPLING_BOSS_ORIGINAL,
             "resampling_threshold": 3,
         }
         evaluation, ready = reset_paper_evaluation(*parameters, **options)
@@ -399,7 +407,7 @@ class PaperEvaluationTests(unittest.TestCase):
 
         self.assertEqual(seen, {
             "posterior_samples": 2,
-            "resampling_strategy": RESAMPLING_COUNT_THRESHOLD,
+            "resampling_strategy": RESAMPLING_BOSS_ORIGINAL,
             "resampling_threshold": 3,
         })
         self.assertIn("| BOSS [Tabular] |", report)

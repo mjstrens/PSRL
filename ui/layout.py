@@ -33,6 +33,7 @@ from planning.value_iteration import DP_MAX_ITERATIONS, DP_TOLERANCE
 from training.session import (
     ALGORITHM_PSRL,
     ALGORITHM_UCBVI,
+    AUTO_COUNT,
     DEFAULT_BOSS_POSTERIOR_SAMPLES,
     DEFAULT_EPISODE_STEP_LIMIT,
     DEFAULT_POSTERIOR_SAMPLES,
@@ -43,6 +44,7 @@ from training.session import (
     ENVIRONMENT_DEARDEN,
     ENVIRONMENT_RIVERSWIM,
     HYPOTHESIS_RESAMPLE_INTERVAL,
+    RESAMPLING_BOSS_ORIGINAL,
     RESAMPLING_COUNT_THRESHOLD,
     RESAMPLING_FIXED_INTERVAL,
     RIVERSWIM_EPISODE_STEPS,
@@ -200,9 +202,11 @@ def _select_posterior_method(method: str):
         raise ValueError(f"Unknown posterior-sampling method: {method}")
     boss = method == "BOSS"
     return (
-        gr.update(value=DEFAULT_BOSS_POSTERIOR_SAMPLES if boss else 1, visible=boss),
-        gr.update(value=RESAMPLING_COUNT_THRESHOLD if boss else RESAMPLING_FIXED_INTERVAL),
-        gr.update(visible=boss),
+        gr.update(value=AUTO_COUNT if boss else 1, visible=boss),
+        gr.update(value=RESAMPLING_BOSS_ORIGINAL if boss else RESAMPLING_FIXED_INTERVAL),
+        gr.update(
+            value=AUTO_COUNT if boss else DEFAULT_RESAMPLING_THRESHOLD, visible=boss
+        ),
     )
 
 
@@ -294,7 +298,7 @@ def _posterior_controls_visibility(
     return (
         gr.update(visible=psrl and method == "BOSS"),
         gr.update(visible=psrl),
-        gr.update(visible=psrl and resampling_strategy == RESAMPLING_COUNT_THRESHOLD),
+        gr.update(visible=psrl and resampling_strategy != RESAMPLING_FIXED_INTERVAL),
         gr.update(visible=psrl),
     )
 
@@ -528,8 +532,9 @@ $K$ samples.""",
                         label="Posterior-sampling method",
                         info=(
                             "Thompson uses one posterior sample and defaults to fixed-interval "
-                            "resampling. BOSS defaults to five samples and count-threshold "
-                            "resampling. Override resampling in Algorithm parameters."
+                            "resampling. BOSS defaults to five samples and BOSS "
+                            "resampling as published (pairs frozen once known). Override "
+                            "resampling in Algorithm parameters."
                         ),
                     )
                     ucbvi_bonus_scale_input = gr.Checkbox(
@@ -654,30 +659,47 @@ $K$ samples.""",
                         algorithm_parameter_notes = gr.Markdown(visible=False)
                         posterior_samples_input = ClippedNumber(
                             value=DEFAULT_POSTERIOR_SAMPLES,
-                            minimum=1,
-                            maximum=20,
+                            minimum=AUTO_COUNT,
+                            maximum=500,
                             step=1,
                             precision=0,
                             label="Posterior MDP samples K",
-                            info="For K > 1, planning maximizes over all sampled action versions.",
+                            info=(
+                                "For K > 1, planning maximizes over all sampled action versions. "
+                                "0 = automatic: 2 + states + actions for Count + Freeze (BOSS), "
+                                f"{DEFAULT_BOSS_POSTERIOR_SAMPLES} for other strategies."
+                            ),
                             visible=False,
                         )
                         resampling_strategy_dropdown = gr.Dropdown(
                             choices=[
-                                ("Fixed-step interval", RESAMPLING_FIXED_INTERVAL),
-                                ("State-action count threshold", RESAMPLING_COUNT_THRESHOLD),
+                                ("Fixed Interval", RESAMPLING_FIXED_INTERVAL),
+                                ("Count + Freeze (BOSS)", RESAMPLING_BOSS_ORIGINAL),
+                                ("Count Trigger", RESAMPLING_COUNT_THRESHOLD),
                             ],
                             value=RESAMPLING_FIXED_INTERVAL,
-                            label="PSRL resampling strategy",
-                            info="Resample after any state-action pair accumulates B observations since the previous posterior set.",
+                            label="Resampling strategy",
+                            info=(
+                                "Fixed Interval resamples every fixed number of steps. Count + Freeze "
+                                "(BOSS, Asmuth et al., 2009) freezes a state-action pair's posterior "
+                                "once it has B observations and redraws the K models only when a pair "
+                                "becomes known; it keeps no asymptotic zero-regret guarantee because "
+                                "learning stops. Count Trigger keeps learning and resamples once any "
+                                "pair gains B observations since the last draw. Thompson defaults to "
+                                "Fixed Interval, BOSS to Count + Freeze."
+                            ),
                         )
                         resampling_threshold_input = ClippedNumber(
                             value=DEFAULT_RESAMPLING_THRESHOLD,
-                            minimum=1,
+                            minimum=AUTO_COUNT,
                             maximum=1000,
                             step=1,
                             precision=0,
                             label="Count threshold B",
+                            info=(
+                                "0 = automatic: 2 + states + actions for Count + Freeze (BOSS), "
+                                f"{DEFAULT_RESAMPLING_THRESHOLD} for Count Trigger."
+                            ),
                             visible=False,
                         )
                         tabular_concentration_input = ClippedNumber(
@@ -912,15 +934,11 @@ $K$ samples.""",
                         show_label=False,
                     )
                     with gr.Row():
-                        paper_evaluation_btn = gr.Button(
-                            "Go",
-                            variant="primary",
-                        )
+                        paper_evaluation_btn = gr.Button("▶", variant="primary", min_width=60)
                         pause_paper_evaluation_btn = gr.Button(
-                            "Pause evaluation",
-                            variant="stop",
+                            "⏸", variant="stop", visible=False, min_width=60,
                         )
-                        reset_paper_evaluation_btn = gr.Button("Reset evaluation")
+                        reset_paper_evaluation_btn = gr.Button("⏮", min_width=60)
                 with gr.Column(scale=2):
                     paper_results_out = gr.Markdown(elem_classes=["evaluation-results"])
 
@@ -1308,29 +1326,38 @@ $K$ samples.""",
         inputs=paper_inputs,
         outputs=[paper_evaluation_state, paper_results_out],
     )
+    eval_btns = [paper_evaluation_btn, pause_paper_evaluation_btn]
+    show_eval_pause = lambda: (gr.Button(visible=False), gr.Button(visible=True))
+    show_eval_go = lambda: (gr.Button(visible=True), gr.Button(visible=False))
     paper_evaluation_event = paper_evaluation_btn.click(
+        fn=show_eval_pause,
+        outputs=eval_btns,
+        queue=False,
+    ).then(
         fn=_run_paper_evaluation,
         inputs=paper_inputs + [paper_evaluation_state],
         outputs=[paper_evaluation_state, paper_results_out],
         concurrency_limit=1,
     )
+    paper_evaluation_event.then(fn=show_eval_go, outputs=eval_btns, queue=False)
     pause_paper_evaluation_btn.click(
         fn=stop_paper_evaluation,
         inputs=[paper_evaluation_state],
         outputs=[paper_evaluation_state, paper_results_out],
         cancels=[paper_evaluation_event],
-    )
+    ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     reset_paper_evaluation_btn.click(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
         outputs=[paper_evaluation_state, paper_results_out],
-    )
+        cancels=[paper_evaluation_event],
+    ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     environment_select_event.then(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
         outputs=[paper_evaluation_state, paper_results_out],
         cancels=[paper_evaluation_event],
-    )
+    ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     big_maze_select_event.then(
         fn=_update_paper_run_count,
         inputs=[big_maze_checkbox, paper_run_count_slider, standard_paper_run_count_state],
@@ -1340,7 +1367,7 @@ $K$ samples.""",
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
         outputs=[paper_evaluation_state, paper_results_out],
-    )
+    ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     replicate_strens_btn.click(
         fn=_replicate_strens_settings,
         inputs=[chart_settings_state, *environment_inputs[2:]],
@@ -1364,7 +1391,7 @@ $K$ samples.""",
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
         outputs=[paper_evaluation_state, paper_results_out],
-    )
+    ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     reset_input_types = (
         gr.Checkbox, gr.CheckboxGroup, gr.Dropdown, gr.Number,
         gr.Radio, gr.Slider, gr.Textbox,
@@ -1378,6 +1405,7 @@ $K$ samples.""",
         expected_return_title, trajectory_title, learning_curve_title, algorithm_parameter_notes,
         river_swim_group, expected_return_column, trajectory_column,
         paper_psrl_options, paper_boss_options, play_btn, pause_btn, rollout_btn,
+        *eval_btns,
     ]))
     _reset_all_defaults = {}
     for control in reset_all_controls:

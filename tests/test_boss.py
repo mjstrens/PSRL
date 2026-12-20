@@ -6,6 +6,7 @@ import numpy as np
 from training.loop import _advance_training_step, _noisy_greedy_action, plan_hypothesis
 from training.session import (
     ENVIRONMENT_RIVERSWIM,
+    RESAMPLING_BOSS_ORIGINAL,
     RESAMPLING_COUNT_THRESHOLD,
     RESAMPLING_FIXED_INTERVAL,
     init_session,
@@ -29,7 +30,7 @@ class BossVariantTests(unittest.TestCase):
         ])
         self.assertFalse(layout.posterior_samples_input.visible)
         for method, k, resampling, visible in (
-            ("BOSS", 5, RESAMPLING_COUNT_THRESHOLD, True),
+            ("BOSS", 0, RESAMPLING_BOSS_ORIGINAL, True),
             ("Thompson", 1, RESAMPLING_FIXED_INTERVAL, False),
         ):
             sample_update, strategy_update, threshold_update = event.fn(method)
@@ -37,12 +38,33 @@ class BossVariantTests(unittest.TestCase):
             self.assertEqual(sample_update["visible"], visible)
             self.assertEqual(strategy_update["value"], resampling)
             self.assertEqual(threshold_update["visible"], visible)
+            self.assertEqual(threshold_update["value"], 0 if visible else 10)
+
+    def test_auto_counts_scale_with_problem_only_for_count_and_freeze(self):
+        def counts(strategy, n_states=20):
+            session = init_session(
+                environment=ENVIRONMENT_RIVERSWIM,
+                river_swim={"n_states": n_states},
+                posterior_samples=0,
+                resampling_strategy=strategy,
+                resampling_threshold=0,
+            )
+            return session["posterior_samples"], session["resampling_threshold"]
+
+        self.assertEqual(counts(RESAMPLING_BOSS_ORIGINAL), (24, 24))
+        self.assertEqual(counts(RESAMPLING_BOSS_ORIGINAL, 6), (10, 10))
+        self.assertEqual(counts(RESAMPLING_COUNT_THRESHOLD), (5, 10))
+        self.assertEqual(counts(RESAMPLING_FIXED_INTERVAL), (5, 10))
 
     def test_advanced_resampling_override_preserves_method_defaults(self):
         from ui import layout
 
         for method in ("Thompson", "BOSS"):
-            for strategy in (RESAMPLING_FIXED_INTERVAL, RESAMPLING_COUNT_THRESHOLD):
+            for strategy in (
+                RESAMPLING_BOSS_ORIGINAL,
+                RESAMPLING_COUNT_THRESHOLD,
+                RESAMPLING_FIXED_INTERVAL,
+            ):
                 with self.subTest(method=method, strategy=strategy):
                     samples, resampling, threshold, selector = (
                         layout._posterior_controls_visibility("psrl", method, strategy)
@@ -50,7 +72,7 @@ class BossVariantTests(unittest.TestCase):
                     self.assertEqual(samples["visible"], method == "BOSS")
                     self.assertTrue(resampling["visible"])
                     self.assertEqual(
-                        threshold["visible"], strategy == RESAMPLING_COUNT_THRESHOLD
+                        threshold["visible"], strategy != RESAMPLING_FIXED_INTERVAL
                     )
                     self.assertTrue(selector["visible"])
                     self.assertTrue(all(
@@ -97,8 +119,10 @@ class BossVariantTests(unittest.TestCase):
         cases = (
             (1, RESAMPLING_FIXED_INTERVAL, "Strens PSRL"),
             (3, RESAMPLING_FIXED_INTERVAL, "Multi-sample optimistic PSRL"),
-            (1, RESAMPLING_COUNT_THRESHOLD, "PSRL with BOSS resampling"),
-            (3, RESAMPLING_COUNT_THRESHOLD, "BOSS"),
+            (1, RESAMPLING_COUNT_THRESHOLD, "PSRL with count trigger"),
+            (3, RESAMPLING_COUNT_THRESHOLD, "Multi-sample PSRL with count trigger"),
+            (1, RESAMPLING_BOSS_ORIGINAL, "BOSS (K=1)"),
+            (3, RESAMPLING_BOSS_ORIGINAL, "BOSS"),
         )
         for samples, strategy, expected in cases:
             with self.subTest(samples=samples, strategy=strategy):
@@ -220,6 +244,29 @@ class BossVariantTests(unittest.TestCase):
 
                 self.assertEqual(sample.call_count, 2 * samples)
                 self.assertEqual(session["resampling_count_baseline"][0, 0], 2)
+
+    def test_exact_boss_freezes_known_pairs_and_resamples_only_when_one_becomes_known(self):
+        session = init_session(
+            environment=ENVIRONMENT_RIVERSWIM,
+            river_swim={"n_states": 2},
+            posterior_samples=2,
+            resampling_strategy=RESAMPLING_BOSS_ORIGINAL,
+            resampling_threshold=2,
+        )
+        agent = session["agent"]
+        with patch("training.loop._noisy_greedy_action", return_value=0), \
+                patch.object(agent, "sample_mdp", wraps=agent.sample_mdp) as sample:
+            for _ in range(5):
+                _advance_training_step(session)
+                self.assertLessEqual(agent.r_counts.max(), 2)
+
+        known_pairs = int(np.sum(agent.r_counts >= 2))
+        self.assertGreaterEqual(known_pairs, 1)
+        # one initial draw plus one redraw per pair that became known, K samples each
+        self.assertEqual(sample.call_count, 2 * (1 + known_pairs))
+        self.assertEqual(
+            int(agent.r_counts.sum()) + session["boss_ignored_observations"], 5
+        )
 
 
 if __name__ == "__main__":
