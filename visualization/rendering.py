@@ -10,6 +10,7 @@ from algorithms.modelfree import ModelFreeAgent
 from environments.dearden_maze import DeardenMazeEnv
 from environments.protocol import Environment
 from algorithms.pooled_mdp import PooledStrensBayesianDP
+from runtime.backend import is_lite
 
 MAX_DISPLAYED_TRAJECTORIES = 20
 MOST_VISITED_FLAG_STATES = -1
@@ -1125,7 +1126,13 @@ def _render_action_heatmaps(
     return np.asarray(image, dtype=np.uint8)
 
 def _display_trajectories(session: dict) -> list[dict]:
-    return list(session["trajectory_history"][-MAX_DISPLAYED_TRAJECTORIES:])
+    trajectories = list(session["trajectory_history"][-MAX_DISPLAYED_TRAJECTORIES:])
+    if is_lite() and session.get("active_trajectory") and session.get("hypothesis_value_table") is not None:
+        trajectories.append({
+            "trajectory": list(session["active_trajectory"]),
+            "value_table": session["hypothesis_value_table"],
+        })
+    return trajectories[-MAX_DISPLAYED_TRAJECTORIES:]
 
 def _render_current_charts(
     session: dict,

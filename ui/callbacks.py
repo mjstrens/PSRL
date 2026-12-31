@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 import math
 
@@ -57,6 +58,7 @@ from visualization.rendering import (
 )
 
 PROPER_REWARD_PRIOR_STD = 0.01
+LITE_STATUS_STEPS = 5
 ALGORITHM_LABELS = {
     ALGORITHM_PSRL: "PSRL",
     ALGORITHM_UCBVI: "UCBVI-BF (Azar, Osband & Munos 2017)",
@@ -441,6 +443,8 @@ def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None
         + (f"{_flag_state_description(config.flag_state)}."
            if new_session["environment"] == ENVIRONMENT_DEARDEN else "no flags.")
     )
+    if is_lite():
+        status = f"Steps: 0 | {status}"
     return (
         new_session,
         combined_img,
@@ -459,16 +463,23 @@ def run_training(
     _ensure_lite_environment(config)
     if _session_needs_reset(session, config, chart_settings):
         session = _new_session(config, chart_settings)
-        yield (session, gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), None)
+        status = "Steps: 0 | Ready to train." if is_lite() else gr.skip()
+        yield (session, gr.skip(), gr.skip(), status, gr.skip(), gr.skip(), None)
+    elif is_lite():
+        yield (session, gr.skip(), gr.skip(),
+               f"Steps: {session['total_steps']:,} | Training running…",
+               gr.skip(), gr.skip(), gr.skip())
 
     while True:
         with _chart_lock(chart_settings):
             step_result = _advance_training_step(session)
+            lite = is_lite()
+            total_steps = session.get("total_steps", 0)
             if step_result["episode_complete"]:
                 session["reward_hypothesis_rewards"] = session["training_sampled_rewards"]
                 total_observations = _observed_transitions(session)
                 episode_count = len(session["episode_returns"])
-                refresh = chart_settings is None or episode_count % chart_settings.interval == 0
+                refresh = lite or chart_settings is None or episode_count % chart_settings.interval == 0
                 if refresh:
                     combined_img, trajectory_img, learning_curve = _visible_charts(
                         session, config.flag_state, chart_settings,
@@ -485,6 +496,7 @@ def run_training(
                         show_average=not hasattr(session["env"], "reward_rate_steps"),
                     )
                     movement, histogram = gr.skip(), gr.skip()
+                step_status = "" if lite else f"Steps: {total_steps:,} | "
                 status = (
                     f"Episode {episode_count} complete "
                     f"({step_result['completion_reason']}) | "
@@ -492,17 +504,56 @@ def run_training(
                     f"{int(config.episode_step_limit) or 'no-limit'} | "
                     f"{_average_episode_duration_summary(session)} | "
                     f"Return: {session['episode_returns'][-1]:.2f} | "
-                    f"Steps: {session['total_steps']:,} | "
+                    f"{step_status}"
                     f"Accumulated reward: {session['training_reward']:.2f} | "
                     f"Goals: {session['goals_reached']} | "
                     f"{total_observations:,} transitions observed"
                 )
+                if lite:
+                    status = f"Steps: {total_steps:,} | {status}"
                 output = (
                     session, combined_img, trajectory_img, status,
                     learning_curve, movement, histogram,
                 )
+            elif lite and (total_steps == 1 or total_steps % LITE_STATUS_STEPS == 0):
+                refresh = chart_settings is None or total_steps % chart_settings.interval == 0
+                if refresh:
+                    if session.get("training_sampled_rewards") is not None:
+                        session["reward_hypothesis_rewards"] = session["training_sampled_rewards"]
+                    combined_img, trajectory_img, learning_curve = _visible_charts(
+                        session, config.flag_state, chart_settings,
+                    )
+                    movement = _movement_chart(session["agent"], chart_settings)
+                    histogram = _reward_chart(session, chart_settings)
+                else:
+                    combined_img = trajectory_img = learning_curve = movement = histogram = gr.skip()
+                status = (
+                    f"Steps: {total_steps:,} | Episode moves: {session['episode_steps']}/"
+                    f"{session.get('episode_step_limit', 0) or 'no-limit'} | "
+                    f"Accumulated reward: {session['training_reward']:.2f} | "
+                    f"{_observed_transitions(session):,} transitions observed"
+                )
+                output = (session, combined_img, trajectory_img, status, learning_curve, movement, histogram)
         if step_result["episode_complete"]:
             yield output
+        elif lite and (total_steps == 1 or total_steps % LITE_STATUS_STEPS == 0):
+            yield output
+
+
+async def run_training_lite(config: ModelConfig, session: dict | None,
+                            chart_settings: ChartSettings | None = None):
+    stream = run_training(config, session, chart_settings)
+    try:
+        while True:
+            try:
+                output = next(stream)
+            except StopIteration:
+                return
+            yield output
+            await asyncio.sleep(0.01)
+    finally:
+        stream.close()
+
 
 def stop_training(session: dict | None, chart_settings: ChartSettings | None = None):
     if session is None:
@@ -526,6 +577,8 @@ def stop_training(session: dict | None, chart_settings: ChartSettings | None = N
             f"Accumulated reward: {session['training_reward']:.2f}; "
             f"{total_observations:,} transitions observed"
         )
+        if is_lite():
+            status = f"Steps: {session['total_steps']:,} | {status}"
         return (
             session,
             gr.skip(),

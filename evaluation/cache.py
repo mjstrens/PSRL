@@ -313,6 +313,10 @@ class EvaluationCache:
                 self._row_key(key, model, run, phase)
             )
 
+    def get_precomputed(self, key: str, model: str, run: int, phase: int) -> dict | None:
+        row = self.static_rows.get(self._row_key(key, model, run, phase))
+        return row if row is not None and row.get("cpu_source") == "precompute" else None
+
     @staticmethod
     def _row_key(key: str, model: str, run: int, phase: int) -> str:
         return json.dumps([key, model, run, phase], separators=(",", ":"))

@@ -156,7 +156,7 @@ class PaperEvaluationTests(unittest.TestCase):
             stream.close()
             self.assertEqual(paused["cpu_times"], {"boss_tabular": 4.0, "double_q": 9.0})
             _, paused_report = stop_paper_evaluation(paused)
-            self.assertIn("| Total CPU time (s) | | — | 4.0 | 9.0 |", paused_report)
+            self.assertIn("| Average CPU time (s/run) | | — | 4.0 | 9.0 |", paused_report)
             cpu_clock += 1000.0
             completed, report = list(run_paper_evaluation(
                 *parameters, paused, models=models,
@@ -165,7 +165,7 @@ class PaperEvaluationTests(unittest.TestCase):
             self.assertEqual(create.call_count, 4)
             self.assertEqual(completed["cpu_times"], {"boss_tabular": 38.0, "double_q": 88.0})
             rows = [line for line in report.splitlines() if line.startswith("|")]
-            self.assertEqual(rows[-1], "| Total CPU time (s) | | — | 38.0 | 88.0 |")
+            self.assertEqual(rows[-1], "| Average CPU time (s/run) | | — | 19.0 | 44.0 |")
             self.assertEqual(len({len(row.split("|")) for row in rows}), 1)
             reset, _ = reset_paper_evaluation(*parameters, models=models)
             self.assertEqual(reset["cpu_times"], {"boss_tabular": 0.0, "double_q": 0.0})
@@ -186,7 +186,7 @@ class PaperEvaluationTests(unittest.TestCase):
             ))[-1]
         self.assertIs(completed, paused)
         self.assertEqual(completed["cpu_times"], {"tabular": None})
-        self.assertIn("| Total CPU time (s) | | — | — |", report)
+        self.assertIn("| Average CPU time (s/run) | | — | — |", report)
 
     def test_progress_only_reports_run_phase_steps_and_status(self):
         parameters = (0.95, True, False, 0.2, 0.0, 12, 2)

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from evaluation.cache import EvaluationCache, cache_revision
-from evaluation.paper_evaluation import _cache_key, reset_paper_evaluation, run_paper_evaluation
+from evaluation.paper_evaluation import _average_cpu_time, _cache_key, reset_paper_evaluation, run_paper_evaluation
 
 
 class EvaluationCacheTests(unittest.TestCase):
@@ -66,6 +66,28 @@ class EvaluationCacheTests(unittest.TestCase):
             self.assertEqual(cache_revision(), original)
             source.write_bytes(b"first\nchanged\n")
             self.assertNotEqual(cache_revision(), original)
+
+    def test_precomputed_cpu_average_takes_precedence_over_live_cache(self):
+        parameters = (0.99, True, False, 0.1, 0.0, 0, 2)
+        options = {"models": ["tabular"], "river_swim": {"n_states": 20}}
+        evaluation, _ = reset_paper_evaluation(*parameters, **options, cache=False)
+        key = _cache_key(evaluation["config"], "tabular")
+        static = {}
+        for run in (0, 1):
+            for phase in range(1, 9):
+                static[EvaluationCache._row_key(key, "tabular", run, phase)] = {
+                    "reward": 1.0, "cpu_time": (10.0 if run == 0 else 30.0) if phase == 8 else None,
+                    "cpu_source": "precompute",
+                }
+        cache = EvaluationCache(":memory:", revision="test", static_results=static)
+        self.addCleanup(cache.close)
+        for phase in range(1, 9):
+            cache.put(key, "tabular", 1, phase, 2.0, 100.0)
+        restored, report = reset_paper_evaluation(*parameters, **options, cache=cache)
+        self.assertEqual(_average_cpu_time(restored, "tabular"), 15.0)
+        self.assertIn("| Average CPU time (s/run) | | 15.0 |", report)
+        self.assertEqual(_average_cpu_time({"cpu_times": {"tabular": 12.0},
+                                            "live_cpu_runs": {"tabular": 2}}, "tabular"), 6.0)
 
     def test_only_default_environment_and_algorithm_settings_are_cacheable(self):
         parameters = (0.99, True, False, 0.1, 0.0, 0, 1)

@@ -60,11 +60,38 @@ def _load_existing(path: Path, cache: EvaluationCache):
     if data.get("revision") != cache_revision():
         return {}, {}
     rows = {}
-    for row in data.get("rows", []):
+    previous = {}
+    for row in sorted(data.get("rows", []), key=lambda row: (row["key"], row["model"], row["run"], row["phase"])):
+        group = (row["key"], row["model"])
+        prior = previous.get(group, 0.0) if row["run"] == 0 else previous.get((*group, row["run"] - 1))
+        timing = row.get("cpu_time")
+        if timing is not None and prior is not None:
+            timing -= prior
+        row = {**row, "cpu_time": timing}
         cache.put(row["key"], row["model"], row["run"], row["phase"], row["reward"],
                   row.get("cpu_time"), row.get("count_summary"), row.get("duration_summary"))
         rows[(row["key"], row["model"], row["run"], row["phase"])] = row
+        if row["phase"] == max(paper_evaluation.PAPER_PHASES):
+            previous[(*group, row["run"])] = (
+                row["cpu_time"] if row["run"] == 0 else
+                prior + row["cpu_time"] if prior is not None and row["cpu_time"] is not None else None
+            )
     return data.get("presets", {}), rows
+
+
+def _aggregate_timings(rows: dict) -> list[dict]:
+    previous = {}
+    output = []
+    for row in (rows[key] for key in sorted(rows)):
+        group = (row["key"], row["model"])
+        prior = 0.0 if row["run"] == 0 else previous.get((*group, row["run"] - 1))
+        timing = row.get("cpu_time")
+        total = prior + timing if prior is not None and timing is not None else None
+        output.append({**row, "cpu_time": total,
+                       "cpu_source": "precompute" if total is not None else None})
+        if row["phase"] == max(paper_evaluation.PAPER_PHASES):
+            previous[(*group, row["run"])] = total
+    return output
 
 
 def _job_key(preset: str, model: str, run: int) -> str:
@@ -94,7 +121,8 @@ def _run_job(job: tuple[str, str, int]) -> list[dict]:
                 raise RuntimeError(f"Missing precomputed result: {preset}/{model}/{run}/{phase}")
             rows.append({
                 "key": key, "model": model, "run": run, "phase": phase,
-                "reward": row["reward"], "cpu_time": None,
+                "reward": row["reward"], "cpu_time": row.get("cpu_time"),
+                "cpu_source": "precompute" if row.get("cpu_time") is not None else None,
                 "count_summary": row.get("count_summary"),
                 "duration_summary": row.get("duration_summary"),
             })
@@ -105,7 +133,7 @@ def _run_job(job: tuple[str, str, int]) -> list[dict]:
 
 def precompute(tasks: tuple[str, ...], models: tuple[str, ...], runs: int | None,
                output: Path = DEFAULT_OUTPUT, cache_path: Path | None = None,
-               workers: int = 1, progress: bool = False) -> dict:
+               workers: int = 1, progress: bool = False, refresh_timings: bool = False) -> dict:
     if runs is not None and runs < 1:
         raise ValueError("runs must be greater than zero.")
     if workers < 1:
@@ -121,11 +149,14 @@ def precompute(tasks: tuple[str, ...], models: tuple[str, ...], runs: int | None
                 key = _job_key(preset, model, 0)
                 for run in range(options["run_count"]):
                     existing = [cache.get(key, model, run, phase) for phase in paper_evaluation.PAPER_PHASES]
-                    if all(row is not None for row in existing):
+                    if all(row is not None for row in existing) and (
+                        not refresh_timings or all(row["cpu_time"] is not None for row in existing)
+                    ):
                         for phase, row in zip(paper_evaluation.PAPER_PHASES, existing):
                             rows[(key, model, run, phase)] = {
                                 "key": key, "model": model, "run": run, "phase": phase,
-                                "reward": row["reward"], "cpu_time": None,
+                                "reward": row["reward"], "cpu_time": row.get("cpu_time"),
+                                "cpu_source": "precompute" if row.get("cpu_time") is not None else None,
                                 "count_summary": row.get("count_summary"),
                                 "duration_summary": row.get("duration_summary"),
                             }
@@ -156,7 +187,7 @@ def precompute(tasks: tuple[str, ...], models: tuple[str, ...], runs: int | None
                 if progress:
                     print(f"Precomputed {index}/{len(jobs)}: {job}", file=sys.stderr, flush=True)
         data = {"revision": cache_revision(), "presets": presets,
-                "rows": [rows[key] for key in sorted(rows)]}
+                "rows": _aggregate_timings(rows)}
         output.write_text(json.dumps(data, separators=(",", ":")) + "\n", encoding="utf-8")
         return data
     finally:
@@ -171,6 +202,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes (default: 1).")
+    parser.add_argument("--refresh-timings", action="store_true",
+                        help="Rerun selected jobs missing CPU timings; preserve existing rewards when timings are present.")
     args = parser.parse_args()
     tasks = DEFAULT_TASKS if args.tasks == "all" else tuple(args.tasks.split(","))
     models = PAPER_MODELS if args.models == "all" else tuple(args.models.split(","))
@@ -179,5 +212,6 @@ if __name__ == "__main__":
         parser.error(f"Unknown task presets: {sorted(unknown)}")
     if args.workers < 1 or args.runs is not None and args.runs < 1:
         parser.error("workers and runs must be greater than zero")
-    data = precompute(tasks, models, args.runs, args.output, args.cache, args.workers, progress=True)
+    data = precompute(tasks, models, args.runs, args.output, args.cache, args.workers,
+                      progress=True, refresh_timings=args.refresh_timings)
     print(f"Wrote {len(data['rows'])} precomputed phase results to {args.output}")

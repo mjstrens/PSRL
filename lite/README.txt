@@ -21,6 +21,8 @@ Browser cache data is stored in IndexedDB per origin and is not shared between
 users. Lite evaluation shows only available precomputed runs, defaults to that
 count, and cannot start new evaluation runs. Big Maze is unavailable in Lite;
 native Gradio still supports it and continues to use the SQLite cache.
+Lite training shows a visible timestep counter every five steps and refreshes
+charts every ten steps by default (or at each completed episode).
 
 Precompute named defaults:
 
@@ -30,6 +32,10 @@ Add --workers 4 to run independent task/model/run jobs in parallel (default: 1).
 Choose fewer workers for pooled comparisons. Workers retain
 the same run seeds and write through one parent process; existing results are
 reused. Each completed job prints progress to stderr.
+CPU time is recorded per model and phase and accumulated across runs. Use
+--refresh-timings to rerun selected jobs whose timings are missing; ordinary
+precompute reuses existing results. Published timings come from the generating
+machine, not from the visitor's browser.
 
 The output is lite/precomputed.json. It is embedded in the static site and
 served as a read-only baseline; browser-local results remain separate. By

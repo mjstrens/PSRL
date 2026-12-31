@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from unittest.mock import patch
 
@@ -79,7 +80,8 @@ class LiteProofTests(unittest.TestCase):
         evaluation, _ = reset_paper_evaluation(**options, cache=False)
         key = _cache_key(evaluation["config"], "tabular")
         with patch("ui.layout.is_lite", return_value=True), \
-                patch("ui.evaluation.get_evaluation_cache", return_value=cache):
+                patch("ui.evaluation.get_evaluation_cache", return_value=cache), \
+                patch("evaluation.paper_evaluation.get_evaluation_cache", return_value=cache):
             empty, report, slider = layout._reset_paper_evaluation(*args)
             self.assertEqual(report, NO_LITE_RUNS)
             self.assertEqual(slider["value"], 0)
@@ -103,6 +105,71 @@ class LiteProofTests(unittest.TestCase):
         with patch("ui.callbacks.is_lite", return_value=True):
             with self.assertRaisesRegex(gr.Error, "Big Maze is unavailable"):
                 reset_agent(ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0, big_maze=True))
+
+    def test_lite_training_reports_steps_and_refreshes_charts_between_episodes(self):
+        from ui.callbacks import run_training
+        from ui.state import ChartSettings, ModelConfig
+        from training.session import init_session
+
+        session = init_session(episode_step_limit=100)
+        settings = ChartSettings(interval=10, reward=False, movement=False)
+        config = ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 100)
+
+        def step(current):
+            current["total_steps"] += 1
+            current["episode_steps"] += 1
+            return {"episode_complete": False}
+
+        with patch("ui.callbacks.is_lite", return_value=True), \
+                patch("ui.callbacks._advance_training_step", side_effect=step), \
+                patch("ui.callbacks._visible_charts", return_value=("expected", "trajectory", "curve")) as charts:
+            stream = run_training(config, session, settings)
+            starting = next(stream)
+            first = next(stream)
+            second = next(stream)
+            third = next(stream)
+            stream.close()
+        self.assertIn("Training running", starting[3])
+        self.assertIn("Steps: 1", first[3])
+        self.assertIn("Steps: 5", second[3])
+        self.assertIn("Steps: 10", third[3])
+        self.assertEqual(third[1:3], ("expected", "trajectory"))
+        charts.assert_called_once()
+
+    def test_lite_trajectory_includes_active_steps(self):
+        from visualization.rendering import _display_trajectories
+
+        session = {"trajectory_history": [], "active_trajectory": [(0, 0), (0, 1)],
+                   "hypothesis_value_table": np.zeros(2)}
+        with patch("visualization.rendering.is_lite", return_value=True):
+            self.assertEqual(_display_trajectories(session)[0]["trajectory"], [(0, 0), (0, 1)])
+        with patch("visualization.rendering.is_lite", return_value=False):
+            self.assertEqual(_display_trajectories(session), [])
+
+    def test_lite_async_training_yields_to_browser_between_updates(self):
+        from ui.callbacks import run_training_lite
+        from ui.state import ChartSettings, ModelConfig
+        from training.session import init_session
+
+        session = init_session(episode_step_limit=100)
+        config = ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 100)
+
+        def step(current):
+            current["total_steps"] += 1
+            return {"episode_complete": False}
+
+        async def updates():
+            stream = run_training_lite(config, session, ChartSettings(interval=10))
+            first = await anext(stream)
+            second = await anext(stream)
+            await stream.aclose()
+            return first, second
+
+        with patch("ui.callbacks.is_lite", return_value=True), \
+                patch("ui.callbacks._advance_training_step", side_effect=step):
+            first, second = asyncio.run(updates())
+        self.assertIn("Training running", first[3])
+        self.assertIn("Steps: 1", second[3])
 
 
 if __name__ == "__main__":

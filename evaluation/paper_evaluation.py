@@ -250,6 +250,17 @@ def _model_statistics(evaluation: dict, model: str) -> tuple[str, str]:
     return f"{prefix}_state_action_count_summary", f"{prefix}_average_episode_duration_summary"
 
 
+def _average_cpu_time(evaluation: dict, model: str) -> float | None:
+    precomputed = evaluation.get("precomputed_cpu_times", {}).get(model)
+    if precomputed is not None:
+        return precomputed["total"] / precomputed["runs"]
+    timing = evaluation.get("cpu_times", {}).get(model)
+    if timing is None:
+        return None
+    runs = evaluation.get("live_cpu_runs", {}).get(model, 0)
+    return timing / runs if runs else timing
+
+
 def _restore_cached_results(evaluation: dict, cache, allow_nondefault_schedule: bool = False):
     if cache is None or not cache.enabled:
         return
@@ -265,6 +276,9 @@ def _restore_cached_results(evaluation: dict, cache, allow_nondefault_schedule: 
         result_key = MODEL_KEYS[model][1]
         count_key, duration_key = _model_statistics(evaluation, model)
         latest = None
+        precomputed_total = None
+        precomputed_runs = 0
+        live_runs = 0
         for phase in PAPER_PHASES:
             for run in range(config["run_count"]):
                 row = cache.get(key, model, run, phase)
@@ -273,9 +287,22 @@ def _restore_cached_results(evaluation: dict, cache, allow_nondefault_schedule: 
                 evaluation[result_key][phase].append(row["reward"])
                 if latest is None or (run, phase) > latest[:2]:
                     latest = (run, phase, row)
+                if phase == max(PAPER_PHASES):
+                    published = cache.get_precomputed(key, model, run, phase)
+                    if published is not None and published.get("cpu_time") is not None and run == precomputed_runs:
+                        precomputed_total = published["cpu_time"]
+                        precomputed_runs += 1
+                    if row.get("cpu_source") != "precompute" and row.get("cpu_time") is not None:
+                        live_runs += 1
         if latest is not None:
             _, _, row = latest
-            evaluation["cpu_times"][model] = row["cpu_time"]
+            if row.get("cpu_source") != "precompute":
+                evaluation["cpu_times"][model] = row["cpu_time"]
+            if precomputed_runs:
+                evaluation["precomputed_cpu_times"][model] = {
+                    "total": precomputed_total, "runs": precomputed_runs,
+                }
+            evaluation["live_cpu_runs"][model] = live_runs
             evaluation[count_key] = row["count_summary"]
             evaluation[duration_key] = row["duration_summary"]
             evaluation["cached_results"] = True
@@ -723,18 +750,19 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
             )
             + " |"
         )
-    cpu_times = evaluation.get("cpu_times", {})
+    cpu_times = {model: _average_cpu_time(evaluation, model) for model in models}
     timing_cells = " | ".join(
         "—" if cpu_times.get(model) is None else f"{cpu_times[model]:.1f}"
         for model in models
     )
     reference_cpu = "— | " if show_reference else ""
-    lines.append(f"| Total CPU time (s) | | {reference_cpu}{timing_cells} |")
+    lines.append(f"| Average CPU time (s/run) | | {reference_cpu}{timing_cells} |")
     note = (
         "Custom lists relevant overrides from the initial Training defaults for the selected environment; "
         "numeric values use 3 significant figures; — means none. "
-        "CPU time totals evaluation-worker-thread seconds across all phases and runs, including "
-        "initialization and planning but excluding plotting and pauses; — means unavailable. "
+        "CPU time averages evaluation-worker-thread seconds per run across all phases, including "
+        "initialization and planning but excluding plotting and pauses. Precomputed timings are used "
+        "when available; live timings are used only otherwise. — means unavailable. "
         "The best mean in each row is bold. All model columns use the same run seeds. This evaluation computes SE as "
         "sample standard deviation divided by sqrt(n); it is undefined for n < 2. "
         "Reported reward sums the true expected reward for each visited state-action pair "
@@ -868,6 +896,8 @@ def reset_paper_evaluation(
         "phase_steps": 0,
         "cumulative_reward": bool(cumulative_reward),
         "cpu_times": {model: 0.0 for model in models},
+        "precomputed_cpu_times": {},
+        "live_cpu_runs": {},
         "phase_reward": 0.0,
         "pooled_phase_reward": 0.0,
         "session": None,
@@ -1171,6 +1201,9 @@ def run_paper_evaluation(
             evaluation["run_index"] += 1
             evaluation["phase"] = 1
             for model in models:
+                if model not in full_cached:
+                    evaluation.setdefault("live_cpu_runs", {}).setdefault(model, 0)
+                    evaluation["live_cpu_runs"][model] += 1
                 evaluation[MODEL_KEYS[model][0]] = None
             progress = (
                 f"Completed run {evaluation['run_index']} of {evaluation['run_count']}"

@@ -63,6 +63,7 @@ from ui.callbacks import (
     reset_agent,
     run_rollout,
     run_training,
+    run_training_lite,
     select_big_maze,
     select_reward_prior,
     set_chart_interval,
@@ -604,6 +605,11 @@ $K$ samples.""",
                         play_btn = gr.Button("▶ Train", variant="primary")
                         pause_btn = gr.Button("⏸ Pause", variant="stop", visible=False)
                         rollout_btn = gr.Button("🎲 Hypothesis")
+                    if is_lite():
+                        status_out = gr.Textbox(
+                            label="Training progress", value="Ready. Press Train to start.",
+                            interactive=False,
+                        )
                     environment_dropdown = gr.Dropdown(
                         choices=[
                             ("Dearden Maze", ENVIRONMENT_DEARDEN),
@@ -950,8 +956,11 @@ $K$ samples.""",
                             value=10,
                             minimum=1,
                             precision=0,
-                            label="Update charts every N episodes",
-                            info="The performance chart and status update every episode.",
+                            label="Update charts every N steps" if is_lite() else "Update charts every N episodes",
+                            info=(
+                                "Training progress updates every 5 steps; charts refresh at this step interval."
+                                if is_lite() else "The performance chart and status update every episode."
+                            ),
                         )
                     reset_all_btn = gr.Button("Reset All")
                     replicate_strens_btn = gr.Button("Replicate (Strens, 2000) settings")
@@ -990,8 +999,9 @@ $K$ samples.""",
                         show_label=False,
                         type="numpy",
                     )
-                    with gr.Accordion("Status & Metrics", open=False):
-                        status_out = gr.Textbox(show_label=False, interactive=False)
+                    if not is_lite():
+                        with gr.Accordion("Status & Metrics", open=False):
+                            status_out = gr.Textbox(show_label=False, interactive=False)
 
             with gr.Accordion("About", open=False):
                 gr.Markdown(
@@ -1043,6 +1053,7 @@ $K$ samples.""",
                 "custom settings are not cached. In Gradio Lite, only precomputed runs are available; "
                 "the repetition limit follows the selected methods, and Big Maze is unavailable. "
                 "New evaluation runs are disabled; interactive training remains available for other environments. "
+                "CPU times for precomputed results come from the machine that generated them. "
                 "PSRL and BOSS use their default "
                 "sampling settings. Each checked suboption runs "
                 "independently and gets its own results column; unchecked parent methods are excluded."
@@ -1181,7 +1192,7 @@ $K$ samples.""",
         outputs=[play_btn, pause_btn],
         queue=False,
     ).then(
-        fn=with_config(run_training),
+        fn=with_config(run_training_lite if is_lite() else run_training),
         inputs=session_inputs,
         outputs=view_outputs,
         concurrency_limit=1,

@@ -105,7 +105,11 @@ def with_config(callback):
     """
     count = len(fields(ModelConfig))
 
-    if inspect.isgeneratorfunction(callback):
+    if inspect.isasyncgenfunction(callback):
+        async def adapted(*values):
+            async for output in callback(ModelConfig(*values[:count]), *values[count:]):
+                yield output
+    elif inspect.isgeneratorfunction(callback):
         def adapted(*values):
             yield from callback(ModelConfig(*values[:count]), *values[count:])
     else:
