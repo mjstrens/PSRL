@@ -14,6 +14,7 @@ from algorithms.modelfree import MODEL_FREE_AGENTS
 from algorithms.pooled_mdp import PooledStrensBayesianDP
 from algorithms.ucbvi import DEFAULT_BONUS_SCALE, UCBVIAgent, resolve_bonus_scale
 from environments.dearden_maze import DeardenMazeEnv
+from environments.oceanswim import OceanSwimEnv
 from environments.protocol import Environment
 from environments.riverswim import RiverSwimEnv
 
@@ -25,12 +26,15 @@ RESAMPLING_FIXED_INTERVAL = "fixed_interval"
 RESAMPLING_COUNT_THRESHOLD = "count_threshold"
 RESAMPLING_BOSS_ORIGINAL = "boss_original"
 DEFAULT_RESAMPLING_THRESHOLD = 10
-AUTO_COUNT = 0  # K or B left at 0: Count + Freeze (BOSS) uses 2 + states + actions
+AUTO_COUNT = 0  # K or B left at 0: Count + Freeze (BOSS) uses 2 + states + actions, capped
+AUTO_MAX_POSTERIOR_SAMPLES = 20
+AUTO_MAX_RESAMPLING_THRESHOLD = 50
 Q_VALUE_NOISE_STD = 1e-6
 ALGORITHM_PSRL = "psrl"
 ALGORITHM_UCBVI = "ucbvi"
 ENVIRONMENT_DEARDEN = "dearden"
 ENVIRONMENT_RIVERSWIM = "riverswim"
+ENVIRONMENT_OCEANSWIM = "oceanswim"
 RIVERSWIM_EPISODE_STEPS = 20  # reporting block length when there is no reset
 DEFAULT_GAMMA = 0.99
 BIG_MAZE_DEFAULT_GAMMA = 0.995
@@ -40,6 +44,11 @@ DEFAULT_TRAINING_STOCHASTIC_REWARD = True
 DEFAULT_RIVER_SWIM_OPTIONS = {
     "n_states": 20, "p_right": 0.35, "reward_left": 0.005,
     "reward_right": 1.0, "episodic": False, "neighbors_only": False,
+}
+DEFAULT_OCEAN_SWIM_OPTIONS = {
+    "size": OceanSwimEnv.DEFAULT_SIZE,
+    "mdp_seed": OceanSwimEnv.DEFAULT_MDP_SEED,
+    "reward_prior_mean": OceanSwimEnv.DEFAULT_REWARD_PRIOR_MEAN,
 }
 
 
@@ -107,15 +116,38 @@ def resolve_resampling_counts(
     auto = 2 + env.n_states + env.act_dim
     boss = resampling_strategy == RESAMPLING_BOSS_ORIGINAL
     if posterior_samples == AUTO_COUNT:
-        posterior_samples = auto if boss else DEFAULT_BOSS_POSTERIOR_SAMPLES
+        posterior_samples = min(auto, AUTO_MAX_POSTERIOR_SAMPLES) if boss else DEFAULT_BOSS_POSTERIOR_SAMPLES
     if resampling_threshold == AUTO_COUNT:
-        resampling_threshold = auto if boss else DEFAULT_RESAMPLING_THRESHOLD
+        resampling_threshold = min(auto, AUTO_MAX_RESAMPLING_THRESHOLD) if boss else DEFAULT_RESAMPLING_THRESHOLD
     return posterior_samples, resampling_threshold
 
 
 def make_river_swim(params: dict | None, seed: int) -> RiverSwimEnv:
     env_params = {k: v for k, v in (params or {}).items() if k != "episodic"}
     return RiverSwimEnv(seed=seed, **env_params)
+
+
+def make_ocean_swim(
+    params: dict | None,
+    seed: int,
+    neighbors_only: bool = True,
+    transition_concentration: float = DEFAULT_TRANSITION_CONCENTRATION,
+    reward_prior_std: float = DEFAULT_REWARD_PRIOR_STD,
+    zero_reward_probability: float = DEFAULT_ZERO_REWARD_PROBABILITY,
+    proper_reward_prior: bool = False,
+    reward_prior_kappa: float = DEFAULT_REWARD_PRIOR_KAPPA,
+) -> OceanSwimEnv:
+    options = {
+        **DEFAULT_OCEAN_SWIM_OPTIONS,
+        "neighbors_only": neighbors_only,
+        "transition_concentration": transition_concentration,
+        "reward_prior_std": reward_prior_std,
+        "zero_reward_probability": zero_reward_probability,
+        "proper_reward_prior": proper_reward_prior,
+        "reward_prior_kappa": reward_prior_kappa,
+        **(params or {}),
+    }
+    return OceanSwimEnv(seed=seed, **options)
 
 
 def init_session(
@@ -141,6 +173,7 @@ def init_session(
     posterior_samples: int = DEFAULT_POSTERIOR_SAMPLES,
     resampling_strategy: str = RESAMPLING_FIXED_INTERVAL,
     resampling_threshold: int = DEFAULT_RESAMPLING_THRESHOLD,
+    ocean_swim: dict | None = None,
 ):
     if algorithm not in (ALGORITHM_PSRL, ALGORITHM_UCBVI, *MODEL_FREE_AGENTS):
         raise ValueError(f"Unknown algorithm: {algorithm}")
@@ -162,12 +195,24 @@ def init_session(
             raise ValueError(f"{name} must be greater than 0.")
     env: Environment
     requested_step_limit = int(episode_step_limit)
+    continuing = False
     if environment == ENVIRONMENT_RIVERSWIM:
         env = make_river_swim(river_swim, seed)
         river_episodic = bool((river_swim or {}).get("episodic", False))
         if not river_episodic:
             episode_step_limit = RIVERSWIM_EPISODE_STEPS
+        continuing = not river_episodic
         include_wall_states = False
+    elif environment == ENVIRONMENT_OCEANSWIM:
+        env = make_ocean_swim(
+            ocean_swim, seed, neighbors_only, transition_concentration,
+            reward_prior_std, zero_reward_probability, proper_reward_prior, reward_prior_kappa,
+        )
+        if not episode_step_limit:
+            episode_step_limit = env.reward_rate_steps
+            continuing = True
+        include_wall_states = False
+        big_maze = False
     elif environment == ENVIRONMENT_DEARDEN:
         env = DeardenMazeEnv(
             slip_prob=0.1,
@@ -226,6 +271,7 @@ def init_session(
         "big_maze": bool(big_maze),
         "environment": environment,
         "river_swim": dict(river_swim or {}),
+        "ocean_swim": {**DEFAULT_OCEAN_SWIM_OPTIONS, **(ocean_swim or {})},
         "stochastic_reward": env.stochastic_reward,
         "posterior_model": posterior_model,
         "algorithm": algorithm,
@@ -244,7 +290,7 @@ def init_session(
         "reward_prior_kappa": float(reward_prior_kappa),
         "episode_step_limit": int(episode_step_limit),
         "episode_step_limit_setting": requested_step_limit,
-        "continuing": environment == ENVIRONMENT_RIVERSWIM and not river_episodic,
+        "continuing": continuing,
         "total_steps": 0,
         "training_reward": 0.0,
         "episode_returns": [],

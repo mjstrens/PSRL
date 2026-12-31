@@ -162,10 +162,34 @@ def _heatmap_value_scale(value_grid: np.ndarray, valid_mask: np.ndarray) -> int:
     return scale
 
 
-def _format_heatmap_value(value: float, precision: int = 2) -> str:
+def _format_heatmap_value(value: float, precision: int = 3) -> str:
+    if precision < 1:
+        raise ValueError("Heatmap precision must be at least one significant figure.")
+    if value == 0:
+        return "0" if precision == 1 else "0." + "0" * (precision - 1)
+    decimal_places = max(0, precision - 1 - math.floor(math.log10(abs(value))))
+    positional = f"{value:.{decimal_places}f}"
+    if abs(value) >= 0.001:
+        return positional
+    scientific = np.format_float_scientific(
+        value, precision=precision - 1, unique=False, trim="k",
+    )
+    mantissa, exponent = scientific.split("e")
+    scientific = f"{mantissa}e{int(exponent)}"
+    return scientific if len(scientific) < len(positional) else positional
+
+
+def _fit_heatmap_value(value: float, font, width: float) -> str:
+    for precision in (3, 2, 1):
+        label = _format_heatmap_value(value, precision)
+        left, _, right, _ = font.getbbox(label)
+        if right - left <= width:
+            return label
     if 0 < abs(value) < 0.001:
-        return "<0.001" if value > 0 else ">-0.001"
-    return np.format_float_positional(value, precision=precision, unique=False, fractional=False, trim="-")
+        left, _, right, _ = font.getbbox("~0")
+        if right - left <= width:
+            return "~0"
+    return ""
 
 
 def _add_scale_header(image: Image.Image, scale: int) -> Image.Image:
@@ -326,8 +350,10 @@ def render_combined_view(
             action = -1 if is_goal else int(policy_grid[r, c])
             has_arrow = action in (0, 1, 2, 3)
 
-            label = _format_heatmap_value(val / value_scale)
             label_font = flag_font if (r, c) in env.flag_locations else font
+            label = _fit_heatmap_value(
+                val / value_scale, label_font, cell_px * (0.34 if (r, c) in env.flag_locations else 0.62),
+            )
             bbox = draw.textbbox((0, 0), label, font=label_font)
             tw = bbox[2] - bbox[0]
             th = bbox[3] - bbox[1]
@@ -464,8 +490,10 @@ def render_trajectory_history(
                 if _luminance(cell_rgb) >= 140.0
                 else (248, 250, 252)
             )
-            label = _format_heatmap_value(cell_value / value_scale)
             label_font = flag_font if (r, c) in env.flag_locations else font
+            label = _fit_heatmap_value(
+                cell_value / value_scale, label_font, cell_px * (0.34 if (r, c) in env.flag_locations else 0.62),
+            )
             bbox = draw.textbbox((0, 0), label, font=label_font)
             text_width = bbox[2] - bbox[0]
             text_height = bbox[3] - bbox[1]
@@ -823,9 +851,9 @@ def render_pooled_action_transition_heatmaps(
         "Pooled action transition means",
         "Shared effect probabilities; rows: row change; columns: column change. Reset means are separate.",
         "reset mean",
-        lambda value: f"{value:.2f}",
+        _format_heatmap_value,
         panel_details=[
-            f"pooled: {pooled_counts[action]}, reset mean: {reset_values[action]:.2f}"
+            f"pooled: {pooled_counts[action]}, reset mean: {_format_heatmap_value(reset_values[action])}"
             for action in range(agent.env.act_dim)
         ],
         action_names=_action_names(agent.env),
@@ -852,8 +880,8 @@ def render_exception_action_transition_heatmaps(
                 other_values[action] += probability
 
     details = [
-        f"exceptions: {counts[action]}, reset: {reset_values[action]:.2f}, "
-        f"other: {other_values[action]:.2f}"
+        f"exceptions: {counts[action]}, reset: {_format_heatmap_value(reset_values[action])}, "
+        f"other: {_format_heatmap_value(other_values[action])}"
         if counts[action]
         else "exceptions: 0, mean: n/a"
         for action in range(agent.env.act_dim)
@@ -864,7 +892,7 @@ def render_exception_action_transition_heatmaps(
         "Sampled exception transition means by action",
         "Equal average per sampled-exception state-action pair, including unobserved pairs; flag changes combined.",
         "reset mean",
-        lambda value: f"{value:.2f}",
+        _format_heatmap_value,
         panel_details=details,
         available=counts > 0,
         action_names=_action_names(agent.env),

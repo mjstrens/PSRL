@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from evaluation.paper_evaluation import (
     PAPER_MODELS, _paper_results_report, reset_paper_evaluation, run_paper_evaluation,
-    stop_paper_evaluation,
+    set_paper_cumulative, stop_paper_evaluation,
 )
 from training.session import (
     RESAMPLING_BOSS_ORIGINAL,
@@ -13,6 +13,116 @@ from training.session import (
 
 
 class PaperEvaluationTests(unittest.TestCase):
+    def test_evaluation_table_bold_values_keep_the_table_font_size(self):
+        from ui import layout
+
+        self.assertTrue(layout.paper_cumulative_checkbox.value)
+        self.assertIn(
+            ".evaluation-results table strong {\n    font-size: inherit;\n    font-weight: 700;",
+            layout.INFO_CSS,
+        )
+
+    def test_cumulative_reward_sums_within_runs_without_changing_phase_data(self):
+        evaluation, _ = reset_paper_evaluation(
+            0.99, True, False, 0.1, 0.0, 0, 2, models=["tabular", "pooled"],
+        )
+        self.assertTrue(evaluation["cumulative_reward"])
+        evaluation["results"][1] = [1.0, 3.0]
+        evaluation["results"][2] = [4.0, 8.0]
+        evaluation["results"][3] = [2.0, 6.0]
+        evaluation["pooled_results"][1] = [2.0, 4.0]
+        evaluation["pooled_results"][2] = [5.0, 9.0]
+        evaluation["pooled_results"][3] = [3.0, 7.0]
+        same, report = set_paper_cumulative(True, evaluation)
+        self.assertIs(same, evaluation)
+        self.assertIn("### **Dearden Maze:** cumulative reward", report)
+        self.assertIn("cumulative reward earned", report)
+        self.assertIn("by the end of each 20,000-step phase", report)
+        self.assertIn("| 2 | 2 | 2513.0 ± — | 8.0 ± 3.0 | **10.0 ± 3.0** |", report)
+        self.assertIn("| 3 | 2 | — | 12.0 ± 5.0 | **15.0 ± 5.0** |", report)
+        self.assertEqual(evaluation["results"][2], [4.0, 8.0])
+        self.assertEqual(evaluation["pooled_results"][2], [5.0, 9.0])
+        _, report = set_paper_cumulative(False, evaluation)
+        self.assertIn("| 2 | 2 | 1763.0 ± 7.0 | 6.0 ± 2.0 | **7.0 ± 2.0** |", report)
+
+    def test_cumulative_reward_excludes_runs_missing_a_previous_phase(self):
+        evaluation, _ = reset_paper_evaluation(
+            0.99, True, False, 0.1, 0.0, 0, 2, models=["tabular"],
+            cumulative_reward=True,
+        )
+        evaluation["results"][1] = [1.0]
+        evaluation["results"][2] = [4.0, 8.0]
+        report = _paper_results_report(evaluation)
+        self.assertIn("| 2 | 1 | 2513.0 ± — | 5.0 ± — |", report)
+        self.assertIn("a run is included only when all preceding phases are available", report)
+
+    def test_large_reward_entries_share_a_thousands_multiplier_in_the_heading(self):
+        evaluation, _ = reset_paper_evaluation(
+            0.99, True, False, 0.1, 0.0, 0, 2, models=["tabular", "pooled"],
+            ocean_swim={"size": 10}, cumulative_reward=False,
+        )
+        evaluation["results"][1] = [35084.1, 35284.1]
+        evaluation["pooled_results"][1] = [10000.0, 10000.0]
+        evaluation["results"][2] = [-12000.0, -12000.0]
+        evaluation["pooled_results"][2] = [9999.0, 9999.0]
+        report = _paper_results_report(evaluation)
+        self.assertIn("(mean ± standard error; **×1,000**):", report)
+        self.assertIn("| 1 | 2 | **35.2 ± 0.1** | 10.0 ± 0.0 |", report)
+        self.assertIn("| 2 | 2 | -12.0 ± 0.0 | **10.0 ± 0.0** |", report)
+        self.assertEqual(evaluation["results"][1], [35084.1, 35284.1])
+
+    def test_reward_scaling_threshold_and_standard_errors(self):
+        evaluation, _ = reset_paper_evaluation(
+            0.99, True, False, 0.1, 0.0, 0, 2, models=["tabular"],
+            ocean_swim={"size": 10}, cumulative_reward=False,
+        )
+        evaluation["results"][1] = [9999.9]
+        self.assertNotIn("×1,000", _paper_results_report(evaluation))
+        evaluation["results"][1] = [10000.0]
+        self.assertIn("(mean ± standard error; **×1,000**):", _paper_results_report(evaluation))
+        evaluation["results"][1] = [-20000.0, 20000.0]
+        report = _paper_results_report(evaluation)
+        self.assertIn("(mean ± standard error; **×1,000**):", report)
+        self.assertIn("| 1 | 2 | 0.0 ± 20.0 |", report)
+
+    def test_scaling_applies_to_cumulative_values_and_published_reference(self):
+        evaluation, _ = reset_paper_evaluation(
+            0.99, True, False, 0.1, 0.0, 0, 1, models=["tabular"],
+            cumulative_reward=True,
+        )
+        evaluation["results"][1] = [6000.0]
+        evaluation["results"][2] = [5000.0]
+        report = _paper_results_report(evaluation)
+        self.assertIn("(mean ± standard error; **×1,000**):", report)
+        self.assertIn("| 1 | 1 | 0.8 ± 0.0 | 6.0 ± — |", report)
+        self.assertIn("| 2 | 1 | 2.5 ± — | 11.0 ± — |", report)
+
+    def test_cumulative_display_does_not_restart_an_evaluation(self):
+        parameters = (0.99, True, False, 0.1, 0.0, 0, 1)
+        evaluation, _ = reset_paper_evaluation(
+            *parameters, models=["tabular"], cumulative_reward=False,
+        )
+        with patch("evaluation.paper_evaluation.PAPER_PHASES", (1, 2)), \
+                patch("evaluation.paper_evaluation.PAPER_PHASE_STEPS", 2), \
+                patch("evaluation.paper_evaluation.PAPER_PROGRESS_INTERVAL", 1), \
+                patch("evaluation.paper_evaluation._advance_training_step", return_value={"reward": 1.0}):
+            stream = run_paper_evaluation(
+                *parameters, evaluation, models=["tabular"], cumulative_reward=False,
+            )
+            paused, _ = next(stream)
+            session = paused["session"]
+            set_paper_cumulative(True, paused)
+            resumed, report = next(stream)
+            self.assertIs(resumed, paused)
+            self.assertIs(resumed["session"], session)
+            self.assertIn("cumulative reward earned", report)
+            stream.close()
+            resumed, _ = next(run_paper_evaluation(
+                *parameters, paused, models=["tabular"], cumulative_reward=True,
+            ))
+            self.assertIs(resumed, paused)
+            self.assertIs(resumed["session"], session)
+
     def test_cpu_time_accumulates_per_model_across_phases_runs_and_resume(self):
         parameters = (0.99, True, False, 0.1, 0.0, 0, 2)
         models = ["boss_tabular", "double_q"]
@@ -543,7 +653,7 @@ class PaperEvaluationTests(unittest.TestCase):
         self.assertIn("| PSRL [Tabular] | PSRL [Pooled] |", report)
         self.assertIn("| Author, year | | Strens, 2000 | Strens, 2000 | N/A, 2026 |", report)
         self.assertIn("| Phase | Runs | Strens 2000 published |", report)
-        self.assertIn("| 1 | 1 | 750 ± 6 | 1.0 ± — | **2.0 ± —** |", report)
+        self.assertIn("| 1 | 1 | 750.0 ± 6.0 | 1.0 ± — | **2.0 ± —** |", report)
 
     def test_paper_evaluation_applies_and_tracks_concentrations(self):
         parameters = (0.99, True, False, 0.1, 0.0, 0, 1)
@@ -622,12 +732,13 @@ class PaperEvaluationTests(unittest.TestCase):
         self.assertNotIn("Strens 2000 published", report)
         self.assertIn("| Phase | Runs | PSRL [Tabular] | PSRL [Pooled] |", report)
         self.assertIn("| 1 | 1 | 0.0 ± — | 0.0 ± — |", report)
-        self.assertNotIn("750 ± 6", report)
+        self.assertNotIn("750.0 ± 6.0", report)
         self.assertNotIn("Reference results", report)
 
     def test_big_maze_report_omits_reference_at_all_progress_stages(self):
         parameters = (0.995, True, False, 0.005, 0.0, 0, 4)
         evaluation, ready = reset_paper_evaluation(*parameters, big_maze=True)
+        evaluation["cumulative_reward"] = False
         evaluation["results"][2] = [1.0, 3.0]
         evaluation["pooled_results"][2] = [2.0, 4.0]
         for report in (ready, _paper_results_report(evaluation, "Paused")):

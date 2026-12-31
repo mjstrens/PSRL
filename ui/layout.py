@@ -20,6 +20,7 @@ from algorithms.modelfree import (
 )
 from algorithms.ucbvi import GREEDY_BONUS_SCALE
 from environments.dearden_maze import DeardenMazeEnv
+from environments.oceanswim import OceanSwimEnv
 from evaluation.paper_evaluation import (
     BIG_MAZE_RUN_COUNT,
     DEFAULT_PAPER_MODELS,
@@ -27,6 +28,7 @@ from evaluation.paper_evaluation import (
     PAPER_RUN_COUNT,
     reset_paper_evaluation,
     run_paper_evaluation,
+    set_paper_cumulative,
     stop_paper_evaluation,
 )
 from planning.value_iteration import DP_MAX_ITERATIONS, DP_TOLERANCE
@@ -36,12 +38,14 @@ from training.session import (
     AUTO_COUNT,
     DEFAULT_BOSS_POSTERIOR_SAMPLES,
     DEFAULT_EPISODE_STEP_LIMIT,
+    DEFAULT_OCEAN_SWIM_OPTIONS,
     DEFAULT_POSTERIOR_SAMPLES,
     DEFAULT_RESAMPLING_THRESHOLD,
     DEFAULT_RIVER_SWIM_OPTIONS,
     DEFAULT_TRAINING_PROPER_REWARD_PRIOR,
     DEFAULT_TRAINING_STOCHASTIC_REWARD,
     ENVIRONMENT_DEARDEN,
+    ENVIRONMENT_OCEANSWIM,
     ENVIRONMENT_RIVERSWIM,
     HYPOTHESIS_RESAMPLE_INTERVAL,
     RESAMPLING_BOSS_ORIGINAL,
@@ -78,6 +82,12 @@ def _river_swim_spec(settings: ChartSettings) -> dict | None:
     return dict(settings.river_swim)
 
 
+def _ocean_swim_spec(settings: ChartSettings) -> dict | None:
+    if settings.environment != ENVIRONMENT_OCEANSWIM:
+        return None
+    return dict(settings.ocean_swim)
+
+
 def _paper_evaluation_callbacks(names):
     """Build paper-evaluation handlers that read the Gradio inputs by name.
 
@@ -95,7 +105,10 @@ def _paper_evaluation_callbacks(names):
         if options.pop("rmax_enabled"):
             models.append("rmax")
         settings = options.pop("chart_settings")
-        return {**options, "models": models, "river_swim": _river_swim_spec(settings)}
+        return {
+            **options, "models": models, "river_swim": _river_swim_spec(settings),
+            "ocean_swim": _ocean_swim_spec(settings),
+        }
 
     def reset(*values):
         return reset_paper_evaluation(**options(values))
@@ -181,6 +194,8 @@ def _algorithm_display_updates(algorithm: str, show_reward: bool, show_movement:
 def _learning_curve_title(big_maze: bool, settings: ChartSettings | None = None) -> str:
     if settings is not None and settings.environment == ENVIRONMENT_RIVERSWIM:
         steps = 8 + 2 * int(settings.river_swim.get("n_states", 20))
+    elif settings is not None and settings.environment == ENVIRONMENT_OCEANSWIM:
+        steps = 8 + 2 * int(settings.ocean_swim.get("size", DEFAULT_OCEAN_SWIM_OPTIONS["size"]))
     else:
         steps = REWARD_RATE_STEPS * (DeardenMazeEnv.BIG_MAZE_SCALE if big_maze else 1)
     return f"Returns & Reward per {steps} Steps"
@@ -218,6 +233,9 @@ def _replicate_strens_settings(
     reward_right: float,
     river_mode: str,
     any_successor: bool,
+    ocean_size: float = DEFAULT_OCEAN_SWIM_OPTIONS["size"],
+    ocean_seed: float = DEFAULT_OCEAN_SWIM_OPTIONS["mdp_seed"],
+    ocean_reward_mean: float = DEFAULT_OCEAN_SWIM_OPTIONS["reward_prior_mean"],
 ):
     config = ModelConfig(
         gamma=environment_default_gamma(ENVIRONMENT_DEARDEN),
@@ -235,6 +253,7 @@ def _replicate_strens_settings(
         set_environment(
             settings, ENVIRONMENT_DEARDEN, n_states, p_right,
             reward_left, reward_right, river_mode, any_successor,
+            ocean_size, ocean_seed, ocean_reward_mean,
         ),
         strict=True,
     ))
@@ -273,6 +292,7 @@ def _replicate_strens_settings(
         standard_reward_prior_std_state: None,
         paper_run_count_slider: PAPER_RUN_COUNT,
         standard_paper_run_count_state: None,
+        paper_cumulative_checkbox: gr.update(value=False),
         play_btn: gr.update(visible=True),
         pause_btn: gr.update(visible=False),
     })
@@ -309,6 +329,10 @@ INFO_CSS = """
 }
 .evaluation-results th {
     font-family: system-ui, sans-serif;
+    font-weight: 700;
+}
+.evaluation-results table strong {
+    font-size: inherit;
     font-weight: 700;
 }
 .psrl-optimality-note > .label-wrap > span:first-child {
@@ -436,12 +460,13 @@ INFO_JS = """
 with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learning") as demo:
     gr.Markdown(
         "## Explorations in Posterior Sampling for Reinforcement Learning\n"
-        "Compare posterior-sampling agents with other RL methods on the Dearden Maze and RiverSwim."
+        "Compare posterior-sampling agents with other RL methods on the Dearden Maze, RiverSwim and OceanSwim."
     )
     session_state = gr.State()
     chart_settings_state = gr.State(ChartSettings(
         environment=DEFAULT_ENVIRONMENT,
         river_swim=DEFAULT_RIVER_SWIM_OPTIONS,
+        ocean_swim=DEFAULT_OCEAN_SWIM_OPTIONS,
     ))
     paper_evaluation_state = gr.State()
     episode_timeout_override_state = gr.State(None)
@@ -481,6 +506,7 @@ $K$ samples.""",
                         choices=[
                             ("Dearden Maze", ENVIRONMENT_DEARDEN),
                             ("RiverSwim", ENVIRONMENT_RIVERSWIM),
+                            ("OceanSwim", ENVIRONMENT_OCEANSWIM),
                         ],
                         value=DEFAULT_ENVIRONMENT,
                         label="Environment",
@@ -594,6 +620,34 @@ $K$ samples.""",
                                     label="Right-bank reward", min_width=0,
                                     info="Large, hard-to-reach reward: paid when staying in the last state after swimming right (probability 0.6).",
                                 )
+                        with gr.Column(visible=False) as ocean_swim_group:
+                            ocean_size_slider = ClippedSlider(
+                                OceanSwimEnv.MIN_SIZE, OceanSwimEnv.MAX_SIZE,
+                                value=DEFAULT_OCEAN_SWIM_OPTIONS["size"], step=1,
+                                label="OceanSwim grid side",
+                                info=(
+                                    f"Choose {OceanSwimEnv.MIN_SIZE}×{OceanSwimEnv.MIN_SIZE} through "
+                                    f"{OceanSwimEnv.MAX_SIZE}×{OceanSwimEnv.MAX_SIZE} states, "
+                                    "with four actions (up, down, left, right)."
+                                ),
+                            )
+                            ocean_seed_input = ClippedNumber(
+                                value=DEFAULT_OCEAN_SWIM_OPTIONS["mdp_seed"],
+                                minimum=0, precision=0, interactive=True,
+                                label="OceanSwim MDP seed",
+                                info="Defaults to 42 across methods and runs; change it to draw another reproducible MDP.",
+                            )
+                            ocean_reward_mean_input = ClippedNumber(
+                                value=DEFAULT_OCEAN_SWIM_OPTIONS["reward_prior_mean"],
+                                label="OceanSwim reward prior mean",
+                                info="State-action reward means are drawn from this prior mean and the reward prior settings below.",
+                            )
+                            gr.Markdown(
+                                "Transitions are independently drawn from a Dirichlet prior over allowed successors "
+                                "(the tabular concentration below); rewards are stochastic, with means and noise drawn "
+                                "from the reward prior below. Tabular PSRL uses the same transition and reward priors. "
+                                "Actions are labels, not movement biases. No flags, walls or goal."
+                            )
                         big_maze_checkbox = gr.Checkbox(
                             value=False,
                             visible=not DEFAULT_RIVERSWIM,
@@ -622,7 +676,7 @@ $K$ samples.""",
                             info=(
                                 "Checked: self and immediate neighbours; unchecked: any state in "
                                 "the selected state space. Big Maze requires this option. "
-                                "The goal still resets to start."
+                                "The maze goal still resets to start; OceanSwim has no walls or reset goal."
                             ),
                         )
                         include_wall_states_checkbox = gr.Checkbox(
@@ -641,7 +695,7 @@ $K$ samples.""",
                             visible=not DEFAULT_RIVERSWIM,
                             step=1,
                             label="Optional episode timeout (moves)",
-                            info="0 disables the timeout.",
+                            info="0 disables the timeout; continuing OceanSwim reports in 8 + 2 × grid side steps.",
                         )
                     with gr.Accordion("Algorithm parameters", open=False) as algorithm_accordion:
                         gamma_slider = ClippedSlider(
@@ -705,7 +759,7 @@ $K$ samples.""",
                         tabular_concentration_input = ClippedNumber(
                             value=DEFAULT_TRANSITION_CONCENTRATION,
                             label="Tabular transition concentration α",
-                            info="Positive pseudo-count per active effect.",
+                            info="Positive pseudo-count per active effect; also the OceanSwim Dirichlet concentration per successor.",
                         )
                         pooled_shared_concentration_input = ClippedNumber(
                             value=PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
@@ -725,7 +779,8 @@ $K$ samples.""",
                             info=(
                                 "Positive scale for reward noise. In proper-prior mode, the "
                                 "conditional prior standard deviation of the mean is σ/√κ₀. "
-                                "Selecting Big Maze sets σ₀ to 0.005; you can adjust it."
+                                "Selecting Big Maze sets σ₀ to 0.005; you can adjust it. "
+                                "OceanSwim uses this as its reward-prior scale."
                             ),
                         )
                         proper_reward_prior_input = gr.Checkbox(
@@ -849,8 +904,12 @@ $K$ samples.""",
                     "continues training until Pause. The sampled reward model can be shown "
                     "during training or before a hypothesis rollout begins. By default episodes have no artificial timeout "
                     "(paper behavior); an optional timeout is available below. The performance chart refreshes "
-                    "each episode; other charts refresh at the selected interval. Rewards use a state-action model with unknown "
+                    "each episode; other charts refresh at the selected interval. Heatmap values show three significant "
+                    "figures when space permits; counts remain exact. Rewards use a state-action model with unknown "
                     "mean and precision; an optional proper Normal-Gamma prior is available. "
+                    "OceanSwim is a continuing square grid with no flags or goal: each state-action transition is drawn "
+                    "from a Dirichlet prior and stochastic state-action rewards from a Normal-Gamma prior. The MDP seed fixes "
+                    "the draw across methods and evaluation runs (default seed 42); a positive timeout optionally resets to the start. "
                     "DP value iteration is capped at "
                     f"{DP_MAX_ITERATIONS} sweeps at tolerance {DP_TOLERANCE:g}; if it does not "
                     "converge, the last iterate is used."
@@ -875,7 +934,7 @@ $K$ samples.""",
                 "(PSRL, BOSS, UCBVI, R-Max, and/or Q-learning variants), each with "
                 f"eight {PAPER_PHASE_STEPS:,}-step phases "
                 f"({PAPER_PHASE_STEPS * DeardenMazeEnv.BIG_MAZE_SCALE:,} steps for Big Maze). "
-                "RiverSwim phases are 1,250 steps. "
+                "RiverSwim and OceanSwim phases are 1,250 steps. "
                 "Progress is saved every 5,000 steps so evaluation can be paused "
                 "and resumed. The results table updates at the end of every phase. "
                 "PSRL and BOSS use their default "
@@ -891,6 +950,11 @@ $K$ samples.""",
                         step=1,
                         label="Independent runs",
                         info="The paper used 16 standard-maze runs; Big Maze defaults to 4.",
+                    )
+                    paper_cumulative_checkbox = gr.Checkbox(
+                        value=True,
+                        label="Show cumulative reward",
+                        info="Off: reward per phase. On: total reward from phase 1 to the end of each phase, within each run.",
                     )
                     gr.Markdown("### Model-based methods")
                     paper_psrl_checkbox = gr.Checkbox(value=True, label="PSRL (Thompson)")
@@ -1152,9 +1216,10 @@ $K$ samples.""",
         chart_settings_state, environment_dropdown, river_n_states_slider,
         river_p_right_input, river_reward_left_input, river_reward_right_input,
         river_mode_radio, river_any_successor_checkbox,
+        ocean_size_slider, ocean_seed_input, ocean_reward_mean_input,
     ]
     environment_outputs = [
-        river_swim_group, big_maze_checkbox, stochastic_reward_checkbox,
+        river_swim_group, ocean_swim_group, big_maze_checkbox, stochastic_reward_checkbox,
         neighbors_only_checkbox, include_wall_states_checkbox, flag_state_dropdown,
         episode_timeout_slider,
     ]
@@ -1174,6 +1239,11 @@ $K$ samples.""",
         (river_reward_right_input, "submit"),
         (river_mode_radio, "input"),
         (river_any_successor_checkbox, "input"),
+        (ocean_size_slider, "release"),
+        (ocean_seed_input, "blur"),
+        (ocean_seed_input, "submit"),
+        (ocean_reward_mean_input, "blur"),
+        (ocean_reward_mean_input, "submit"),
     ):
         if environment_control is environment_dropdown:
             register_event = environment_select_event.then
@@ -1279,7 +1349,7 @@ $K$ samples.""",
         )
     for control in (
         river_n_states_slider, episode_timeout_slider, gamma_slider,
-        zero_reward_probability_input, paper_run_count_slider,
+        zero_reward_probability_input, paper_run_count_slider, ocean_size_slider,
     ):
         control.release(fn=lambda value: value, inputs=[control], outputs=[control])
     paper_controls = {
@@ -1306,6 +1376,7 @@ $K$ samples.""",
         "rmax_enabled": paper_rmax_checkbox,
         "model_free": paper_model_free_group,
         "chart_settings": chart_settings_state,
+        "cumulative_reward": paper_cumulative_checkbox,
     }
     for parent, children in (
         (paper_psrl_checkbox, paper_psrl_options),
@@ -1320,6 +1391,12 @@ $K$ samples.""",
     paper_inputs = list(paper_controls.values())
     _reset_paper_evaluation, _run_paper_evaluation = _paper_evaluation_callbacks(
         tuple(paper_controls)
+    )
+    paper_cumulative_checkbox.change(
+        fn=set_paper_cumulative,
+        inputs=[paper_cumulative_checkbox, paper_evaluation_state],
+        outputs=[paper_evaluation_state, paper_results_out],
+        queue=False,
     )
     demo.load(
         fn=_reset_paper_evaluation,
@@ -1370,12 +1447,13 @@ $K$ samples.""",
     ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     replicate_strens_btn.click(
         fn=_replicate_strens_settings,
-        inputs=[chart_settings_state, *environment_inputs[2:]],
+        inputs=[chart_settings_state, *environment_inputs[2:8]],
         outputs=list(dict.fromkeys([
             *model_inputs, *environment_outputs,
             environment_dropdown, algorithm_family_dropdown, posterior_method_dropdown,
             episode_timeout_override_state, standard_reward_prior_std_state,
-            paper_run_count_slider, standard_paper_run_count_state, play_btn, pause_btn,
+            paper_run_count_slider, standard_paper_run_count_state, paper_cumulative_checkbox,
+            play_btn, pause_btn,
         ])),
         cancels=[training_event, rollout_event, paper_evaluation_event],
         queue=False,
@@ -1403,7 +1481,7 @@ $K$ samples.""",
         ),
         *view_outputs, paper_results_out,
         expected_return_title, trajectory_title, learning_curve_title, algorithm_parameter_notes,
-        river_swim_group, expected_return_column, trajectory_column,
+        river_swim_group, ocean_swim_group, expected_return_column, trajectory_column,
         paper_psrl_options, paper_boss_options, play_btn, pause_btn, rollout_btn,
         *eval_btns,
     ]))

@@ -14,6 +14,7 @@ from algorithms.bayesian_dp import (
 )
 from algorithms.pooled_mdp import PooledStrensBayesianDP
 from algorithms.ucbvi import DEFAULT_BONUS_SCALE, resolve_bonus_scale
+from environments.oceanswim import OceanSwimEnv
 from training.loop import (
     _average_episode_duration_statistics,
     _advance_training_step,
@@ -29,6 +30,7 @@ from training.session import (
     DEFAULT_POSTERIOR_SAMPLES,
     DEFAULT_RESAMPLING_THRESHOLD,
     ENVIRONMENT_DEARDEN,
+    ENVIRONMENT_OCEANSWIM,
     ENVIRONMENT_RIVERSWIM,
     RESAMPLING_FIXED_INTERVAL,
     environment_default_gamma,
@@ -65,9 +67,13 @@ ALGORITHM_LABELS = {
 
 
 def _environment_options(settings: "ChartSettings | None") -> dict:
-    if settings is None or settings.environment != ENVIRONMENT_RIVERSWIM:
+    if settings is None:
         return {}
-    return {"environment": ENVIRONMENT_RIVERSWIM, "river_swim": dict(settings.river_swim)}
+    if settings.environment == ENVIRONMENT_RIVERSWIM:
+        return {"environment": ENVIRONMENT_RIVERSWIM, "river_swim": dict(settings.river_swim)}
+    if settings.environment == ENVIRONMENT_OCEANSWIM:
+        return {"environment": ENVIRONMENT_OCEANSWIM, "ocean_swim": dict(settings.ocean_swim)}
+    return {}
 
 
 def _algorithm_settings_changed(
@@ -83,10 +89,15 @@ def _algorithm_settings_changed(
             chart_settings.environment == ENVIRONMENT_RIVERSWIM
             and session.get("river_swim") != chart_settings.river_swim
         )
+        or (
+            chart_settings.environment == ENVIRONMENT_OCEANSWIM
+            and session.get("ocean_swim") != chart_settings.ocean_swim
+        )
     ):
         return True
     if (
         stochastic_reward is not None
+        and session.get("environment", ENVIRONMENT_DEARDEN) == ENVIRONMENT_DEARDEN
         and session.get("stochastic_reward", False) != bool(stochastic_reward)
     ):
         return True
@@ -121,8 +132,13 @@ def _session_needs_reset(
         or session.get("reward_prior_kappa", DEFAULT_REWARD_PRIOR_KAPPA)
         != float(config.reward_prior_kappa)
         or session.get("neighbors_only", True) != bool(config.neighbors_only)
-        or session.get("include_wall_states", False) != bool(config.include_wall_states)
-        or session.get("big_maze", False) != bool(config.big_maze)
+        or (
+            session.get("environment", ENVIRONMENT_DEARDEN) == ENVIRONMENT_DEARDEN
+            and (
+                session.get("include_wall_states", False) != bool(config.include_wall_states)
+                or session.get("big_maze", False) != bool(config.big_maze)
+            )
+        )
         or abs(
             session.get("reward_prior_std", DEFAULT_REWARD_PRIOR_STD)
             - float(config.reward_prior_std)
@@ -206,8 +222,13 @@ def set_environment(
     reward_right: float,
     river_mode: str = "Continuing",
     any_successor: bool = True,
+    ocean_size: float = OceanSwimEnv.DEFAULT_SIZE,
+    ocean_seed: float = 42,
+    ocean_reward_mean: float = 0.0,
 ):
     """Store the UI environment choice, converting unrestricted to neighbour-only support."""
+    if environment == ENVIRONMENT_OCEANSWIM:
+        OceanSwimEnv.validate_size(ocean_size)
     with settings.lock:
         settings.environment = environment
         settings.river_swim = {
@@ -218,11 +239,20 @@ def set_environment(
             "episodic": river_mode == "Episodic",
             "neighbors_only": not bool(any_successor),
         }
+        settings.ocean_swim = {
+            "size": int(ocean_size),
+            "mdp_seed": int(ocean_seed),
+            "reward_prior_mean": float(ocean_reward_mean),
+        }
     river = environment == ENVIRONMENT_RIVERSWIM
+    ocean = environment == ENVIRONMENT_OCEANSWIM
     show_episode_timeout = not river or river_mode == "Episodic"
     return (
         gr.update(visible=river),
-        *(gr.update(visible=not river) for _ in range(5)),
+        gr.update(visible=ocean),
+        *(gr.update(visible=not river and not ocean) for _ in range(2)),
+        gr.update(visible=not river),
+        *(gr.update(visible=not river and not ocean) for _ in range(2)),
         gr.update(visible=show_episode_timeout),
     )
 
@@ -359,7 +389,13 @@ def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None
         f"rewards {env.reward_left:g}/{env.reward_right:g}, "
         f"episode timeout={new_session['episode_step_limit']} moves)"
         if new_session["environment"] == ENVIRONMENT_RIVERSWIM
-        else "the Dearden Maze environment"
+        else (
+            f"OceanSwim ({env.size}×{env.size}, MDP seed={env.mdp_seed}, "
+            f"transition α={env.transition_concentration:g}, "
+            f"stochastic reward prior mean={env.reward_prior_mean:g}, scale={env.reward_prior_std:g})"
+            if new_session["environment"] == ENVIRONMENT_OCEANSWIM
+            else "the Dearden Maze environment"
+        )
     )
     algorithm_name = ALGORITHM_LABELS[config.algorithm]
     if config.algorithm == ALGORITHM_PSRL:
@@ -375,7 +411,7 @@ def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None
         f"{f' with the {config.posterior_model} posterior' if config.algorithm == ALGORITHM_PSRL else ''}: "
         + (
             ""
-            if new_session["environment"] == ENVIRONMENT_RIVERSWIM
+            if new_session["environment"] in (ENVIRONMENT_RIVERSWIM, ENVIRONMENT_OCEANSWIM)
             else f"{env.rows}×{env.cols}, "
             f"{env.rows * env.cols - len(env.walls)} walkable locations, "
             "3 flags, 0.1 slip; "
@@ -388,9 +424,13 @@ def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None
             f"kappa_0={float(config.reward_prior_kappa):g}, "
             if config.algorithm == ALGORITHM_PSRL else ""
         ) +
-        f"wall states={'included' if config.include_wall_states else 'excluded'}, "
-        f"episode timeout={'off' if int(config.episode_step_limit) == 0 else f'{int(config.episode_step_limit)} moves'}, "
-        f"{_flag_state_description(config.flag_state)}."
+        (f"wall states={'included' if config.include_wall_states else 'excluded'}, "
+         if new_session["environment"] == ENVIRONMENT_DEARDEN else "") +
+        (f"continuing ({new_session['episode_step_limit']}-step reporting blocks), "
+         if new_session.get("continuing") and new_session["environment"] == ENVIRONMENT_OCEANSWIM
+         else f"episode timeout={'off' if int(config.episode_step_limit) == 0 else f'{int(config.episode_step_limit)} moves'}, ")
+        + (f"{_flag_state_description(config.flag_state)}."
+           if new_session["environment"] == ENVIRONMENT_DEARDEN else "no flags.")
     )
     return (
         new_session,

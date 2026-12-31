@@ -13,6 +13,7 @@ from algorithms.pooled_mdp import PooledStrensBayesianDP
 from algorithms.ucbvi import DEFAULT_BONUS_SCALE
 from training.session import (
     ALGORITHM_PSRL,
+    DEFAULT_OCEAN_SWIM_OPTIONS,
     DEFAULT_POSTERIOR_SAMPLES,
     DEFAULT_RESAMPLING_THRESHOLD,
     ENVIRONMENT_DEARDEN,
@@ -40,6 +41,7 @@ class ChartSettings:
         self, reward: bool = True, movement: bool = False, interval: int = 10,
         expected: bool = True, trajectory: bool = True,
         environment: str = ENVIRONMENT_DEARDEN, river_swim: dict | None = None,
+        ocean_swim: dict | None = None,
     ):
         self.reward = reward
         self.movement = movement
@@ -48,12 +50,15 @@ class ChartSettings:
         self.trajectory = trajectory
         self.environment = environment
         self.river_swim = dict(river_swim or {})
+        self.ocean_swim = dict(
+            DEFAULT_OCEAN_SWIM_OPTIONS if ocean_swim is None else ocean_swim
+        )
         self.lock = RLock()
 
     def __deepcopy__(self, memo):
         copied = ChartSettings(
             self.reward, self.movement, self.interval, self.expected, self.trajectory,
-            self.environment, self.river_swim,
+            self.environment, self.river_swim, self.ocean_swim,
         )
         memo[id(self)] = copied
         return copied

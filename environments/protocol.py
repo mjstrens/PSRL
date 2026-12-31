@@ -6,7 +6,7 @@ import numpy as np
 
 
 class Environment(Protocol):
-    """Structural interface shared by `DeardenMazeEnv` and `RiverSwimEnv`."""
+    """Structural interface shared by the supported environments."""
 
     @property
     def n_states(self) -> int: ...

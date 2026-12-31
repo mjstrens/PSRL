@@ -51,7 +51,7 @@ class BossVariantTests(unittest.TestCase):
             )
             return session["posterior_samples"], session["resampling_threshold"]
 
-        self.assertEqual(counts(RESAMPLING_BOSS_ORIGINAL), (24, 24))
+        self.assertEqual(counts(RESAMPLING_BOSS_ORIGINAL), (20, 24))
         self.assertEqual(counts(RESAMPLING_BOSS_ORIGINAL, 6), (10, 10))
         self.assertEqual(counts(RESAMPLING_COUNT_THRESHOLD), (5, 10))
         self.assertEqual(counts(RESAMPLING_FIXED_INTERVAL), (5, 10))

@@ -18,12 +18,14 @@ from training.session import (
     BIG_MAZE_DEFAULT_REWARD_PRIOR_STD,
     AUTO_COUNT,
     DEFAULT_BOSS_POSTERIOR_SAMPLES,
+    DEFAULT_OCEAN_SWIM_OPTIONS,
     DEFAULT_POSTERIOR_SAMPLES,
     DEFAULT_RESAMPLING_THRESHOLD,
     DEFAULT_RIVER_SWIM_OPTIONS,
     DEFAULT_TRAINING_PROPER_REWARD_PRIOR,
     DEFAULT_TRAINING_STOCHASTIC_REWARD,
     ENVIRONMENT_DEARDEN,
+    ENVIRONMENT_OCEANSWIM,
     ENVIRONMENT_RIVERSWIM,
     RESAMPLING_BOSS_ORIGINAL,
     RESAMPLING_COUNT_THRESHOLD,
@@ -159,11 +161,13 @@ def _model_custom_settings(model: str, config: dict) -> str:
             changes.append(f"{label}={text}")
 
     river = config.get("river_swim")
-    big_maze = bool(config["big_maze"]) and not river
+    ocean = config.get("ocean_swim")
+    big_maze = bool(config["big_maze"]) and not river and not ocean
     posterior = BOSS_MODELS.get(model, model)
     bayesian = posterior in ("tabular", "pooled")
     model_based = bayesian or model in UCBVI_MODEL_SCALES or model == "rmax"
-    environment = ENVIRONMENT_RIVERSWIM if river else ENVIRONMENT_DEARDEN
+    environment = (ENVIRONMENT_RIVERSWIM if river else
+                   ENVIRONMENT_OCEANSWIM if ocean else ENVIRONMENT_DEARDEN)
     add("γ", config["gamma"], environment_default_gamma(environment, big_maze))
     if river:
         for key, label in (
@@ -181,6 +185,14 @@ def _model_custom_settings(model: str, config: dict) -> str:
             )
         if model_based:
             add("neighbour-only successors", bool(river.get("neighbors_only", False)), False)
+    elif ocean:
+        for key, label in (("size", "grid side"), ("mdp_seed", "MDP seed"),
+                           ("reward_prior_mean", "reward prior mean")):
+            default = DEFAULT_OCEAN_SWIM_OPTIONS[key]
+            add(label, ocean.get(key, default), default)
+        add("timeout", config["episode_step_limit"], 0)
+        if model_based:
+            add("neighbour-only successors", config["neighbors_only"], True)
     else:
         add("timeout", config["episode_step_limit"], 0)
         add("wall states", config["include_wall_states"], False)
@@ -247,8 +259,10 @@ def _ucbvi_statistic_lines(evaluation: dict, model: str) -> list[str]:
 RIVERSWIM_PHASE_STEPS = 1250
 
 
-def _phase_length(big_maze: bool, river_swim: dict | None = None) -> int:
-    if river_swim:
+def _phase_length(
+    big_maze: bool, river_swim: dict | None = None, ocean_swim: dict | None = None,
+) -> int:
+    if river_swim or ocean_swim is not None:
         return RIVERSWIM_PHASE_STEPS
     return PAPER_PHASE_STEPS * (DeardenMazeEnv.BIG_MAZE_SCALE if big_maze else 1)
 
@@ -266,6 +280,72 @@ def _state_action_count_summary(session: dict) -> dict[str, int | float]:
 def _paper_results_report(evaluation: dict, progress: str = "") -> str:
     config = evaluation["config"]
     models = config.get("models", DEFAULT_PAPER_MODELS)
+    cumulative = bool(evaluation.get("cumulative_reward", False))
+    paper_values = (
+        {1: (750.0, 6.0), 2: (2513.0, None)} if cumulative
+        else {1: (750.0, 6.0), 2: (1763.0, 7.0), 8: (1864.0, 3.0)}
+    )
+
+    def model_phase_values(model: str, phase: int) -> list[float]:
+        results = evaluation[MODEL_KEYS[model][1]]
+        if not cumulative:
+            return results[phase]
+        prefix = []
+        for prior_phase in PAPER_PHASES:
+            prefix.append(results[prior_phase])
+            if prior_phase == phase:
+                break
+        available = min(len(values) for values in prefix)
+        return [sum(values[run] for values in prefix) for run in range(available)]
+
+    def phase_statistics(values: list[float]) -> tuple[float | None, float | None]:
+        if not values:
+            return None, None
+        sample = np.asarray(values, dtype=np.float64)
+        mean = float(np.mean(sample))
+        standard_error = (
+            math.sqrt(
+                float(np.sum((sample - mean) ** 2))
+                / (len(sample) * (len(sample) - 1))
+            )
+            if len(sample) > 1
+            else None
+        )
+        return mean, standard_error
+
+    phase_values = {
+        phase: [model_phase_values(model, phase) for model in models]
+        for phase in PAPER_PHASES
+    }
+    phase_stats = {
+        phase: [phase_statistics(values) for values in values_by_model]
+        for phase, values_by_model in phase_values.items()
+    }
+    show_reference = (
+        not config["big_maze"]
+        and not config.get("stochastic_reward", False)
+        and not config.get("river_swim")
+        and not config.get("ocean_swim")
+    )
+    scale_candidates = [
+        abs(value)
+        for stats in phase_stats.values()
+        for pair in stats
+        for value in pair
+        if value is not None
+    ]
+    if show_reference:
+        scale_candidates.extend(
+            abs(value) for pair in paper_values.values() for value in pair if value is not None
+        )
+    reward_scale = 1000 if any(value >= 10_000 for value in scale_candidates) else 1
+
+    def format_reward(mean: float | None, standard_error: float | None) -> str:
+        if mean is None:
+            return "—"
+        se = f"{standard_error / reward_scale:.1f}" if standard_error is not None else "—"
+        return f"{mean / reward_scale:.1f} ± {se}"
+
     ready = (
         f"Ready: Run {evaluation['run_index'] + 1} of {evaluation['run_count']}, "
         f"phase {evaluation['phase']}: {evaluation['phase_steps']:,}/"
@@ -273,23 +353,23 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         if evaluation["run_index"] < evaluation["run_count"]
         else f"Completed all {evaluation['run_count']} independent runs"
     )
-    task = "RiverSwim" if config.get("river_swim") else "Big Maze" if config["big_maze"] else "Dearden Maze"
+    task = ("RiverSwim" if config.get("river_swim") else "OceanSwim" if config.get("ocean_swim")
+            else "Big Maze" if config["big_maze"] else "Dearden Maze")
     lines = [
         f"Progress: {progress or ready}",
         "",
-        f"{task}: reward earned by each model within each {config.get('phase_length', PAPER_PHASE_STEPS):,}-step phase "
-        "(mean ± standard error):",
+        (f"### **{task}:** cumulative reward earned by each model by the end of each "
+         f"{config.get('phase_length', PAPER_PHASE_STEPS):,}-step phase "
+         if cumulative else
+         f"### **{task}:** reward earned by each model within each {config.get('phase_length', PAPER_PHASE_STEPS):,}-step phase ")
+        +
+        ("(mean ± standard error; **×1,000**):" if reward_scale > 1 else "(mean ± standard error):"),
         "",
     ]
     model_headers = " | ".join(
         _model_column_label(model, config) for model in models
     )
     separator = "|---:|---:|" + "---:|" * len(models)
-    show_reference = (
-        not config["big_maze"]
-        and not config.get("stochastic_reward", False)
-        and not config.get("river_swim")
-    )
     if not show_reference:
         lines.extend([f"| Phase | Runs | {model_headers} |", separator])
     else:
@@ -419,42 +499,29 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         if model in EXTRA_MODELS:
             statistic_lines.extend(_ucbvi_statistic_lines(evaluation, model))
 
-    paper_values = {1: "750 ± 6", 2: "1763 ± 7", 8: "1864 ± 3"}
-
-    def phase_summary(values: list[float], bold: bool = False) -> str:
-        if not values:
-            return "—"
-        sample = np.asarray(values, dtype=np.float64)
-        mean = float(np.mean(sample))
-        standard_error = (
-            math.sqrt(
-                float(np.sum((sample - mean) ** 2))
-                / (len(sample) * (len(sample) - 1))
-            )
-            if len(sample) > 1
-            else None
-        )
-        se_text = f"{standard_error:.1f}" if standard_error is not None else "—"
-        text = f"{mean:.1f} ± {se_text}"
+    def phase_summary(stats: tuple[float | None, float | None], bold: bool = False) -> str:
+        text = format_reward(*stats)
         return f"**{text}**" if bold else text
 
     for phase in PAPER_PHASES:
-        reference = f"{paper_values.get(phase, '—')} | " if show_reference else ""
-        run_count = len(evaluation[MODEL_KEYS[models[0]][1]][phase])
-        phase_values = [evaluation[MODEL_KEYS[model][1]][phase] for model in models]
-        means = [float(np.mean(values)) if values else None for values in phase_values]
+        reference = (
+            f"{format_reward(*paper_values[phase]) if phase in paper_values else '—'} | "
+            if show_reference else ""
+        )
+        run_count = len(phase_values[phase][0])
+        means = [stats[0] for stats in phase_stats[phase]]
         observed_means = [mean for mean in means if mean is not None]
         # bold the best displayed mean in the row (ties included), unless all are equal
-        rounded = {round(mean, 1) for mean in observed_means}
+        rounded = {round(mean / reward_scale, 1) for mean in observed_means}
         best = max(rounded) if len(rounded) > 1 else None
         lines.append(
             f"| {phase} | {run_count or '—'} | {reference}"
             + " | ".join(
                 phase_summary(
-                    values,
-                    bold=best is not None and mean is not None and round(mean, 1) == best,
+                    stats,
+                    bold=best is not None and mean is not None and round(mean / reward_scale, 1) == best,
                 )
-                for values, mean in zip(phase_values, means)
+                for stats, mean in zip(phase_stats[phase], means)
             )
             + " |"
         )
@@ -478,6 +545,11 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         f"DP value iteration is capped at {DP_MAX_ITERATIONS} sweeps; if it misses "
         f"the {DP_TOLERANCE:g} tolerance, its last iterate is used as an approximation."
     )
+    if cumulative:
+        note += (
+            " Cumulative reward sums completed phases within each run before computing the mean and SE; "
+            "a run is included only when all preceding phases are available. The current in-progress phase is excluded."
+        )
     if show_reference:
         note = (
             f"The paper reports {PAPER_RUN_COUNT} independent Maze runs. {note} "
@@ -485,8 +557,22 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
             "Reference results are reported for phases 1, 2, and 8; other rows show "
             "additional phase returns."
         )
+        if cumulative:
+            note += (
+                " Published cumulative values are available only through phase 2; its SE is unavailable "
+                "because the cross-phase covariance was not published."
+            )
     lines.extend(["", note])
     return "\n".join(lines)
+
+
+def set_paper_cumulative(cumulative: bool, evaluation: dict | None):
+    """Change only the presentation of an evaluation, including a running one."""
+    if evaluation is None:
+        return None, ""
+    evaluation["cumulative_reward"] = bool(cumulative)
+    return evaluation, _paper_results_report(evaluation)
+
 
 def reset_paper_evaluation(
     gamma: float,
@@ -511,6 +597,8 @@ def reset_paper_evaluation(
     boss_posterior_samples: int = AUTO_COUNT,
     boss_resampling_strategy: str = RESAMPLING_BOSS_ORIGINAL,
     boss_resampling_threshold: int = AUTO_COUNT,
+    ocean_swim: dict | None = None,
+    cumulative_reward: bool = True,
 ):
     models = _normalize_models(models)
     posterior_samples, resampling_strategy, resampling_threshold = (
@@ -542,7 +630,7 @@ def reset_paper_evaluation(
             raise ValueError(f"{name} must be greater than 0.")
     if proper_reward_prior and zero_reward_probability != 0.0:
         raise ValueError("The proper reward prior requires zero_reward_probability=0.")
-    if big_maze and not neighbors_only:
+    if big_maze and not neighbors_only and ocean_swim is None:
         raise ValueError("Big Maze requires immediate-neighbour successors.")
     evaluation = {
         "config": {
@@ -552,13 +640,14 @@ def reset_paper_evaluation(
             "big_maze": bool(big_maze),
             "stochastic_reward": stochastic_reward,
             "river_swim": dict(river_swim) if river_swim else None,
+            "ocean_swim": {**DEFAULT_OCEAN_SWIM_OPTIONS, **ocean_swim} if ocean_swim is not None else None,
             "reward_prior_std": float(reward_prior_std),
             "zero_reward_probability": float(zero_reward_probability),
             "proper_reward_prior": bool(proper_reward_prior),
             "reward_prior_kappa": float(reward_prior_kappa),
             "episode_step_limit": int(episode_step_limit),
             "run_count": int(run_count),
-            "phase_length": _phase_length(big_maze, river_swim),
+            "phase_length": _phase_length(big_maze, river_swim, ocean_swim),
             "transition_concentration": float(transition_concentration),
             "alpha_shared": float(alpha_shared),
             "alpha_specific": float(alpha_specific),
@@ -574,6 +663,7 @@ def reset_paper_evaluation(
         "run_count": int(run_count),
         "phase": 1,
         "phase_steps": 0,
+        "cumulative_reward": bool(cumulative_reward),
         "cpu_times": {model: 0.0 for model in models},
         "phase_reward": 0.0,
         "pooled_phase_reward": 0.0,
@@ -634,6 +724,8 @@ def run_paper_evaluation(
     boss_posterior_samples: int = AUTO_COUNT,
     boss_resampling_strategy: str = RESAMPLING_BOSS_ORIGINAL,
     boss_resampling_threshold: int = AUTO_COUNT,
+    ocean_swim: dict | None = None,
+    cumulative_reward: bool = True,
 ):
     models = _normalize_models(models)
     posterior_samples, resampling_strategy, resampling_threshold = (
@@ -662,13 +754,14 @@ def run_paper_evaluation(
         "big_maze": bool(big_maze),
         "stochastic_reward": stochastic_reward,
         "river_swim": dict(river_swim) if river_swim else None,
+        "ocean_swim": {**DEFAULT_OCEAN_SWIM_OPTIONS, **ocean_swim} if ocean_swim is not None else None,
         "reward_prior_std": float(reward_prior_std),
         "zero_reward_probability": float(zero_reward_probability),
         "proper_reward_prior": bool(proper_reward_prior),
         "reward_prior_kappa": float(reward_prior_kappa),
         "episode_step_limit": int(episode_step_limit),
         "run_count": int(run_count),
-        "phase_length": _phase_length(big_maze, river_swim),
+        "phase_length": _phase_length(big_maze, river_swim, ocean_swim),
         "transition_concentration": float(transition_concentration),
         "alpha_shared": float(alpha_shared),
         "alpha_specific": float(alpha_specific),
@@ -685,6 +778,7 @@ def run_paper_evaluation(
         previous_config.setdefault("phase_length", PAPER_PHASE_STEPS)
         previous_config.setdefault("models", DEFAULT_PAPER_MODELS)
         previous_config.setdefault("river_swim", None)
+        previous_config.setdefault("ocean_swim", None)
         previous_config.setdefault("stochastic_reward", previous_config["big_maze"])
         previous_config.setdefault("posterior_samples", DEFAULT_POSTERIOR_SAMPLES)
         previous_config.setdefault(
@@ -720,9 +814,12 @@ def run_paper_evaluation(
             boss_posterior_samples,
             boss_resampling_strategy,
             boss_resampling_threshold,
+            ocean_swim,
+            cumulative_reward,
         )
     else:
         evaluation["config"]["phase_length"] = config["phase_length"]
+        evaluation["cumulative_reward"] = bool(cumulative_reward)
 
     cpu_times = evaluation.setdefault("cpu_times", {model: None for model in models})
     session_options = dict(
@@ -743,7 +840,9 @@ def run_paper_evaluation(
         resampling_threshold=resampling_threshold,
         **(
             {"environment": ENVIRONMENT_RIVERSWIM, "river_swim": river_swim}
-            if river_swim else {}
+            if river_swim else
+            {"environment": ENVIRONMENT_OCEANSWIM, "ocean_swim": ocean_swim}
+            if ocean_swim is not None else {}
         ),
     )
     model_options = {

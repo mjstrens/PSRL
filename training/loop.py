@@ -10,12 +10,14 @@ from environments.dearden_maze import DeardenMazeEnv
 from training.session import (
     DEFAULT_RESAMPLING_THRESHOLD,
     ENVIRONMENT_DEARDEN,
+    ENVIRONMENT_OCEANSWIM,
     ENVIRONMENT_RIVERSWIM,
     HYPOTHESIS_RESAMPLE_INTERVAL,
     Q_VALUE_NOISE_STD,
     RESAMPLING_BOSS_ORIGINAL,
     RESAMPLING_COUNT_THRESHOLD,
     RESAMPLING_FIXED_INTERVAL,
+    make_ocean_swim,
     make_river_swim,
 )
 from visualization.rendering import MAX_DISPLAYED_TRAJECTORIES
@@ -76,6 +78,13 @@ def hypothesis_rollout(
     rollout_seed = int(rng.integers(0, 2**32 - 1))
     if session.get("environment", ENVIRONMENT_DEARDEN) == ENVIRONMENT_RIVERSWIM:
         rollout_env = make_river_swim(session["river_swim"], rollout_seed)
+    elif session.get("environment") == ENVIRONMENT_OCEANSWIM:
+        rollout_env = make_ocean_swim(
+            session["ocean_swim"], rollout_seed, neighbors_only,
+            session["transition_concentration"], session["reward_prior_std"],
+            session["zero_reward_probability"], session["proper_reward_prior"],
+            session["reward_prior_kappa"],
+        )
     else:
         rollout_env = DeardenMazeEnv(
             seed=rollout_seed,

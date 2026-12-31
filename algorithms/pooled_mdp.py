@@ -220,6 +220,8 @@ class PooledStrensBayesianDP(StrensBayesianDP):
         self,
         rng: np.random.Generator,
     ) -> np.ndarray:
+        if self.full_transition_prior:
+            return self._sample_full_transitions(rng, self.alpha_specific)
         observed = self.effect_mask & (self.effect_counts > 0)
         unseen = self.effect_mask & ~observed
         unseen_count = np.sum(unseen, axis=2)
@@ -324,6 +326,10 @@ class PooledStrensBayesianDP(StrensBayesianDP):
     def _specific_posterior_mean(self, state: int, action: int) -> np.ndarray:
         valid = self.effect_mask[state, action]
         counts = self.effect_counts[state, action]
+        if self.full_transition_prior:
+            return self._normalize_full_transition_weights(
+                (counts + self.alpha_specific) * valid, valid,
+            )
         observed = valid & (counts > 0)
         unseen = valid & ~observed
         unseen_count = int(np.sum(unseen))
@@ -411,7 +417,7 @@ class PooledStrensBayesianDP(StrensBayesianDP):
                 action,
                 shared_means,
             )
-        return p_mean, self._mean_rewards()
+        return p_mean, self._reward_posterior_mean()
 
     def pooled_action_transition_means(
         self,

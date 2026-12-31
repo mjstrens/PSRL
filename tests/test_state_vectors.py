@@ -192,6 +192,7 @@ class ParameterVisibilityTests(unittest.TestCase):
         self.assertEqual(updates[app.pooled_local_concentration_input]["value"], 1.0)
         self.assertEqual(updates[app.algorithm_dropdown]["choices"], [["PSRL", "psrl"]])
         self.assertTrue(updates[app.neighbors_only_checkbox]["interactive"])
+        self.assertTrue(updates[app.paper_cumulative_checkbox]["value"])
         session = state[app.session_state._id]
         self.assertEqual(session["total_steps"], 0)
         self.assertEqual(session["env"].n_states, 20)
@@ -252,6 +253,7 @@ class ParameterVisibilityTests(unittest.TestCase):
         self.assertEqual(session["steps_since_hypothesis"], 24)
         self.assertEqual(session["episode_step_limit"], 0)
         self.assertTrue(updates[app.neighbors_only_checkbox]["interactive"])
+        self.assertFalse(updates[app.paper_cumulative_checkbox]["value"])
         for control in (
             app.episode_timeout_override_state,
             app.standard_reward_prior_std_state,
@@ -266,6 +268,7 @@ class ParameterVisibilityTests(unittest.TestCase):
         self.assertEqual(evaluation["config"]["reward_prior_std"], 0.1)
         self.assertEqual(evaluation["config"]["transition_concentration"], 1.0)
         self.assertEqual(evaluation["config"]["zero_reward_probability"], 0.0)
+        self.assertFalse(evaluation["cumulative_reward"])
 
     def test_algorithm_groups_offer_all_evaluation_methods(self):
         from ui import layout as app

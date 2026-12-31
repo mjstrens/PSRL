@@ -8,6 +8,8 @@ from environments.dearden_maze import DeardenMazeEnv
 from visualization.rendering import (
     MOST_VISITED_FLAG_STATES,
     _draw_flag_icons,
+    _fit_heatmap_value,
+    _format_heatmap_value,
     _heatmap_value_font,
     _integer_axis_ticks,
     _load_font,
@@ -242,8 +244,8 @@ class LearningCurveAxisTests(unittest.TestCase):
                 labels = [call.args[2] for call in text.call_args_list]
                 self.assertEqual(scaled.shape, (env.rows * 64 + 24, env.cols * 64, 3))
                 self.assertIn("Values in thousands (x 1,000)", labels)
-                self.assertIn("1", labels)
-                self.assertIn("0.5", labels)
+                self.assertIn("1.00", labels)
+                self.assertIn("0.500", labels)
 
     def test_return_heatmaps_use_fixed_labels_and_bound_tiny_values(self):
         env = DeardenMazeEnv()
@@ -259,7 +261,7 @@ class LearningCurveAxisTests(unittest.TestCase):
                     patch.object(ImageDraw.ImageDraw, "text", autospec=True) as text:
                 render()
                 labels = [call.args[2] for call in text.call_args_list if call.args[2] not in ("S", "G")]
-                self.assertCountEqual(labels, ["100", "1000", "<0.001", ">-0.001"])
+                self.assertCountEqual(labels, ["100", "999", "1.00e-5", "-1.00e-5"])
 
     def test_return_heatmaps_scale_large_negative_values_repeatedly(self):
         env = DeardenMazeEnv()
@@ -275,8 +277,8 @@ class LearningCurveAxisTests(unittest.TestCase):
                 render()
                 labels = [call.args[2] for call in text.call_args_list]
                 self.assertIn("Values divided by 1,000,000", labels)
-                self.assertIn("-1", labels)
-                self.assertIn("0.001", labels)
+                self.assertIn("-1.00", labels)
+                self.assertIn("0.00100", labels)
 
     def test_return_heatmap_ignores_hidden_wall_values_for_scaling(self):
         env = DeardenMazeEnv(include_wall_states=True)
@@ -312,9 +314,9 @@ class LearningCurveAxisTests(unittest.TestCase):
             with self.subTest(render=render), \
                     patch.object(ImageDraw.ImageDraw, "text", autospec=True) as text:
                 render()
-                label = next(call for call in text.call_args_list if call.args[2] == "1.2")
+                label = next(call for call in text.call_args_list if call.args[2] == "1.23")
                 x = label.args[1][0]
-                bounds = label.kwargs["font"].getbbox("1.2")
+                bounds = label.kwargs["font"].getbbox("1.23")
                 self.assertGreaterEqual(x + bounds[0], location[1] * 64 + 0.6 * 64)
                 self.assertLessEqual(x + bounds[2], (location[1] + 1) * 64)
 
@@ -333,6 +335,19 @@ class LearningCurveAxisTests(unittest.TestCase):
         bounds = font.getbbox("0.5")
         self.assertGreater(bounds[3] - bounds[1], old_bounds[3] - old_bounds[1])
         self.assertLessEqual(bounds[2] - bounds[0], 64 * 0.62)
+
+    def test_heatmap_values_use_three_significant_figures_when_they_fit(self):
+        for value, expected in (
+            (0.0, "0.00"), (1.0, "1.00"), (0.5, "0.500"), (1.23456, "1.23"),
+            (12.3456, "12.3"), (123.456, "123"), (-0.012345, "-0.0123"),
+            (0.00012345, "1.23e-4"), (-0.00001, "-1.00e-5"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_format_heatmap_value(value), expected)
+        font = _heatmap_value_font(64, ["-1.23e-4"])
+        self.assertEqual(_fit_heatmap_value(-0.000123, font, 64 * 0.62), "-1.23e-4")
+        flag_font = _heatmap_value_font(64, ["-1.23e-4"], width_ratio=0.34)
+        self.assertEqual(_fit_heatmap_value(-0.000123, flag_font, 64 * 0.34), "-1.2e-4")
 
     def test_movement_count_heatmap_displays_full_integer_counts(self):
         env = DeardenMazeEnv()

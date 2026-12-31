@@ -64,6 +64,8 @@ class StrensBayesianDP:
         self.transition_concentration = float(transition_concentration)
         self.proper_reward_prior = bool(proper_reward_prior)
         self.reward_prior_kappa = float(reward_prior_kappa)
+        self.full_transition_prior = getattr(env, "full_transition_prior", False)
+        self.reward_prior_mean = getattr(env, "reward_prior_mean", self.REWARD_PRIOR_MEAN)
         n_s = env.n_states
         n_a = env.act_dim
         max_effects = max(
@@ -156,7 +158,7 @@ class StrensBayesianDP:
         else:
             row_delta = next_state[0] - state[0]
             col_delta = next_state[1] - state[1]
-        if not is_reset and not (
+        if not is_reset and not getattr(self.env, "allow_arbitrary_movement", False) and not (
             -1 <= row_delta <= 1 and -1 <= col_delta <= 1
         ):
             raise ValueError(
@@ -171,7 +173,7 @@ class StrensBayesianDP:
         )
         if is_reset:
             self.observed_reset_counts_by_action[a] += 1
-        else:
+        elif -1 <= row_delta <= 1 and -1 <= col_delta <= 1:
             self.observed_movement_counts_by_action[a][
                 row_delta + 1,
                 col_delta + 1,
@@ -183,7 +185,7 @@ class StrensBayesianDP:
     def _mean_rewards(self) -> np.ndarray:
         if self.proper_reward_prior:
             return (
-                self.r_sums + self.reward_prior_kappa * self.REWARD_PRIOR_MEAN
+                self.r_sums + self.reward_prior_kappa * self.reward_prior_mean
             ) / (self.r_counts + self.reward_prior_kappa)
         means = np.zeros_like(self.r_sums)
         observed = self.r_counts > 0
@@ -205,7 +207,7 @@ class StrensBayesianDP:
             beta = 0.5 * (
                 self.reward_prior_std**2 + squared_deviations
                 + self.reward_prior_kappa * counts / kappa
-                * (sample_means - self.REWARD_PRIOR_MEAN)**2
+                * (sample_means - self.reward_prior_mean)**2
             )
             precision_gamma = rng.gamma(1.0 + counts / 2.0, scale=1.0)
             return rng.normal(means, np.sqrt(beta / (precision_gamma * kappa)))
@@ -221,7 +223,7 @@ class StrensBayesianDP:
             sample_count = int(np.sum(nonzero_draws))
             if self.zero_reward_probability > 0.0:
                 unobserved_samples[nonzero_draws] = rng.normal(
-                    self.REWARD_PRIOR_MEAN,
+                    self.reward_prior_mean,
                     self.reward_prior_std,
                     size=sample_count,
                 )
@@ -234,7 +236,7 @@ class StrensBayesianDP:
                 )
                 prior_sigma = 1.0 / np.sqrt(prior_precision_squared)
                 unobserved_samples[nonzero_draws] = rng.normal(
-                    self.REWARD_PRIOR_MEAN,
+                    self.reward_prior_mean,
                     prior_sigma,
                 )
         samples[unobserved] = unobserved_samples
@@ -259,6 +261,16 @@ class StrensBayesianDP:
                 sigma / np.sqrt(counts),
             )
         return samples
+
+    def _reward_posterior_mean(self) -> np.ndarray:
+        if self.proper_reward_prior or not hasattr(self.env, "reward_prior_mean"):
+            return self._mean_rewards()
+        means = np.full_like(
+            self.r_sums, (1.0 - self.zero_reward_probability) * self.reward_prior_mean,
+        )
+        observed = self.r_counts > 0
+        means[observed] = self.r_sums[observed] / self.r_counts[observed]
+        return means
 
     def _reward_report(self, sampled_rewards: np.ndarray) -> str:
         observed_means = np.divide(
@@ -297,6 +309,8 @@ class StrensBayesianDP:
         rng: np.random.Generator,
     ) -> tuple[np.ndarray, np.ndarray]:
         counts = self.effect_counts
+        if self.full_transition_prior:
+            return self._sample_full_transitions(rng, self.transition_concentration), self._sample_rewards(rng)
         observed = self.effect_mask & (counts > 0)
         unseen = self.effect_mask & ~observed
         unseen_count = np.sum(unseen, axis=2)
@@ -317,8 +331,38 @@ class StrensBayesianDP:
         p_model = weights / np.sum(weights, axis=2, keepdims=True)
         return p_model, self._sample_rewards(rng)
 
+    @staticmethod
+    def _normalize_full_transition_weights(weights: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        probabilities = np.zeros_like(weights)
+        totals = np.sum(weights, axis=-1, keepdims=True)
+        np.divide(weights, totals, out=probabilities, where=mask & (totals > 0))
+        if np.any(mask & (probabilities == 0)):
+            probabilities[mask & (probabilities == 0)] = np.finfo(float).tiny
+            probabilities /= np.sum(probabilities, axis=-1, keepdims=True)
+        return probabilities
+
+    def _sample_full_transitions(self, rng: np.random.Generator, concentration: float) -> np.ndarray:
+        mask = self.effect_mask
+        weights = np.zeros_like(self.effect_counts)
+        weights[mask] = rng.gamma(self.effect_counts[mask] + concentration, scale=1.0)
+        if not np.all(np.isfinite(weights)):
+            raise FloatingPointError("Full transition weights are not finite.")
+        empty = np.sum(weights, axis=-1) == 0
+        if np.any(empty):
+            for state, action in zip(*np.nonzero(empty)):
+                slots = np.flatnonzero(mask[state, action])
+                weights[state, action, slots[rng.integers(len(slots))]] = 1.0
+        return self._normalize_full_transition_weights(weights, mask)
+
+    def _full_transition_mean(self, concentration: float) -> np.ndarray:
+        return self._normalize_full_transition_weights(
+            (self.effect_counts + concentration) * self.effect_mask, self.effect_mask,
+        )
+
     def posterior_mean_mdp(self) -> tuple[np.ndarray, np.ndarray]:
         counts = self.effect_counts
+        if self.full_transition_prior:
+            return self._full_transition_mean(self.transition_concentration), self._reward_posterior_mean()
         observed = self.effect_mask & (counts > 0)
         unseen = self.effect_mask & ~observed
         unseen_count = np.sum(unseen, axis=2, keepdims=True)
@@ -343,7 +387,7 @@ class StrensBayesianDP:
         )
         p_mean[observed] = observed_probabilities[observed]
         p_mean[unseen] = unseen_probabilities[unseen]
-        return p_mean, self._mean_rewards()
+        return p_mean, self._reward_posterior_mean()
 
     def solve_dp(
         self,
@@ -354,6 +398,11 @@ class StrensBayesianDP:
         *,
         successors: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
+        planning_tolerance = getattr(self.env, "planning_tolerance", None)
+        if planning_tolerance is not None:
+            tol = min(tol, planning_tolerance)
+            if 0 < self.gamma < 1 and tol > 0 and max_iters == DP_MAX_ITERATIONS:
+                max_iters = max(max_iters, math.ceil(math.log(tol) / math.log(self.gamma)) + 1000)
         effect_successors = self.effect_successors if successors is None else successors
         if p_model.shape != effect_successors.shape:
             p_model = np.broadcast_to(p_model, effect_successors.shape)
