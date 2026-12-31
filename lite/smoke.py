@@ -64,8 +64,10 @@ def smoke(url: str):
         expect(progress).to_be_visible()
         page.get_by_role("button", name="▶ Train", exact=True).click()
         expect(page.get_by_role("button", name="⏸ Pause", exact=True)).to_be_visible()
-        expect(progress).to_have_value(re.compile(r"Training running|Steps: [5-9]\b"), timeout=15_000)
-        expect(progress).to_have_value(re.compile(r"Steps: [5-9]\b"), timeout=60_000)
+        expect(progress).to_have_value(
+            re.compile(r"Steps: (?:[5-9]|[1-9]\d+|[1-9]\d{0,2}(?:,\d{3})+)\b"),
+            timeout=60_000,
+        )
         page.get_by_role("button", name="⏸ Pause", exact=True).click()
         expect(page.get_by_role("button", name="▶ Train", exact=True)).to_be_visible()
         page.get_by_role("listbox", name="Environment").click()
