@@ -162,6 +162,7 @@ DEFAULT_ENVIRONMENT = ENVIRONMENT_RIVERSWIM
 DEFAULT_RIVERSWIM = DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM
 LITE_DEFAULT_RUNS = default_lite_runs() if is_lite() else PAPER_RUN_COUNT
 LITE_WARNING = "WARNING! Browser mode computation will be SLOW: consider downloading the repo."
+CUSTOM_PRESET_NOTE = "Custom settings selected. Adjust the controls in Interactive training; current values are unchanged."
 ALGORITHM_FAMILIES = {
     ALGORITHM_PSRL: (ALGORITHM_PSRL,),
     "non_bayesian": (ALGORITHM_UCBVI, "rmax"),
@@ -190,7 +191,7 @@ def _sync_task_preset(environment, big, river_size, p_right, reward_left, reward
 def _select_task_preset(preset, settings, environment, river_size, p_right, reward_left, reward_right,
                         river_mode, any_successor, ocean_size, ocean_seed, reward_mean, big):
     if preset == "custom":
-        return {}
+        return {environment_dropdown: gr.skip()}
     task = TASK_PRESETS[preset]
     if is_lite() and task.get("big_maze"):
         raise gr.Error("Big Maze is unavailable in Gradio Lite.")
@@ -1088,7 +1089,7 @@ $K$ samples.""",
                         ] + [("Custom settings", "custom")],
                         value=DEFAULT_TASK_PRESET,
                         label="Task preset",
-                        info="Named presets are eligible for precomputation and caching; custom settings are not.",
+                        info="Named presets are precomputed. Custom settings keeps the current controls; edit them in Interactive training.",
                     )
                     paper_run_count_slider = ClippedSlider(
                         0 if is_lite() else 1,
@@ -1555,9 +1556,16 @@ $K$ samples.""",
         proper_reward_prior_input,
     ]
     def _reset_for_preset(preset, *values):
+        result = _reset_paper_evaluation(*values)
         if preset == "custom":
-            return (gr.skip(),) * len(paper_reset_outputs)
-        return _reset_paper_evaluation(*values)
+            evaluation, report, *controls = result
+            return (evaluation, f"{CUSTOM_PRESET_NOTE}\n\n{report}", *controls)
+        return result
+
+    def _update_for_preset(preset, *values):
+        if preset == "custom":
+            return (gr.skip(),) * len(view_outputs)
+        return update_view(*values)
 
     def _set_paper_cumulative(cumulative, evaluation):
         if is_lite() and evaluation is not None and evaluation.get("lite_no_runs"):
@@ -1635,8 +1643,8 @@ $K$ samples.""",
             proper_reward_prior_input, paper_cumulative_checkbox, *environment_outputs,
         ])),
     ).then(
-        fn=update_view,
-        inputs=session_inputs,
+        fn=_update_for_preset,
+        inputs=[paper_task_preset_dropdown, *session_inputs],
         outputs=view_outputs,
     ).then(
         fn=_reset_for_preset,

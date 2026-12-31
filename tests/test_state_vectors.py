@@ -107,6 +107,22 @@ class ParameterVisibilityTests(unittest.TestCase):
         self.assertEqual(app.river_n_states_slider.value, 20)
         self.assertEqual(app.ocean_size_slider.value, 10)
 
+    def test_custom_task_preset_preserves_controls_and_resets_current_evaluation(self):
+        from ui import layout as app
+
+        settings = ChartSettings(environment="riverswim", river_swim={"n_states": 20})
+        updates = app._select_task_preset(
+            "custom", settings, "riverswim", 20, 0.35, 0.005, 1.0,
+            "Continuing", True, 10, 42, 0.0, False,
+        )
+        self.assertEqual(updates, {app.environment_dropdown: gr.skip()})
+        event = next(event for event in app.demo.fns.values()
+                     if getattr(event.fn, "__name__", "") == "_reset_for_preset")
+        values = {name: control.value for name, control in app.paper_controls.items()}
+        evaluation, report = event.fn("custom", *(values[name] for name in app.paper_controls))
+        self.assertEqual(evaluation["config"]["river_swim"]["n_states"], 20)
+        self.assertIn(app.CUSTOM_PRESET_NOTE, report)
+
     def test_any_successor_checkbox_matches_training_and_evaluation(self):
         from ui import layout as app
 
