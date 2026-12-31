@@ -1,0 +1,75 @@
+"""Browser smoke test for the generated Gradio Lite site."""
+
+import argparse
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import re
+from threading import Thread
+
+from playwright.sync_api import expect, sync_playwright
+
+
+SITE = Path(__file__).resolve().parent / "site"
+
+
+def smoke(url: str):
+    base = url.rstrip("/") + "/"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context()
+        page = context.new_page()
+        page.goto(base + "poc.html", wait_until="domcontentloaded")
+        page.get_by_role("button", name="Run short OceanSwim evaluation").wait_for(timeout=120_000)
+        assert page.evaluate("navigator.serviceWorker.controller !== null")
+        page.get_by_role("button", name="Run short OceanSwim evaluation").click()
+        result = page.get_by_role("textbox", name="Result")
+        expect(result).to_have_value(re.compile(r"Steps: 20; reward: .*; cache: available"), timeout=30_000)
+        reward = result.input_value()
+        page.wait_for_function("""async () => {
+            const database = await new Promise((resolve, reject) => {
+                const request = indexedDB.open("psrl-evaluation-cache", 1);
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+            return new Promise((resolve, reject) => {
+                const request = database.transaction("values", "readonly").objectStore("values").get("cache");
+                request.onsuccess = () => resolve(request.result != null);
+                request.onerror = () => reject(request.error);
+            });
+        }""", timeout=15_000)
+        page.reload(wait_until="domcontentloaded")
+        page.get_by_role("button", name="Read cached result").wait_for(timeout=120_000)
+        page.get_by_role("button", name="Read cached result").click()
+        expect(result).to_have_value("Cached reward: " + reward.split("reward: ", 1)[1].split(";", 1)[0])
+
+        page.goto(base + "index.html", wait_until="domcontentloaded")
+        page.get_by_role("heading", name="Explorations in Posterior Sampling for Reinforcement Learning").wait_for(timeout=120_000)
+        page.get_by_role("listbox", name="Environment").click()
+        page.get_by_role("option", name="OceanSwim", exact=True).click()
+        expect(page.get_by_role("heading", name="Returns & Reward per 28 Steps")).to_be_visible(timeout=30_000)
+        assert page.locator("img").evaluate_all(
+            "images => images.filter(image => image.src.startsWith('data:image/png')).length"
+        ) >= 3
+        page.get_by_role("tab", name="Evaluation", exact=True).click()
+        expect(page.get_by_role("listbox", name="Task preset")).to_be_visible()
+        expect(page.get_by_role("table")).to_be_visible()
+        browser.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", help="Use an already deployed site instead of starting a local server.")
+    args = parser.parse_args()
+    if args.url:
+        smoke(args.url)
+    else:
+        handler = partial(SimpleHTTPRequestHandler, directory=str(SITE))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            smoke(f"http://127.0.0.1:{server.server_port}")
+        finally:
+            server.shutdown()
+            server.server_close()

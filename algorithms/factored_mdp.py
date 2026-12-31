@@ -5,7 +5,8 @@ import math
 import threading
 
 import numpy as np
-from numba import njit
+
+from runtime.backend import njit
 
 from algorithms.bayesian_dp import (
     DEFAULT_REWARD_PRIOR_STD,

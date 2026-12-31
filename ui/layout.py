@@ -36,6 +36,7 @@ from training.session import (
     ALGORITHM_PSRL,
     ALGORITHM_UCBVI,
     AUTO_COUNT,
+    BIG_MAZE_DEFAULT_REWARD_PRIOR_STD,
     DEFAULT_BOSS_POSTERIOR_SAMPLES,
     DEFAULT_EPISODE_STEP_LIMIT,
     DEFAULT_OCEAN_SWIM_OPTIONS,
@@ -44,6 +45,7 @@ from training.session import (
     DEFAULT_RIVER_SWIM_OPTIONS,
     DEFAULT_TRAINING_PROPER_REWARD_PRIOR,
     DEFAULT_TRAINING_STOCHASTIC_REWARD,
+    DEFAULT_TASK_PRESET,
     ENVIRONMENT_DEARDEN,
     ENVIRONMENT_OCEANSWIM,
     ENVIRONMENT_RIVERSWIM,
@@ -52,6 +54,8 @@ from training.session import (
     RESAMPLING_COUNT_THRESHOLD,
     RESAMPLING_FIXED_INTERVAL,
     RIVERSWIM_EPISODE_STEPS,
+    TASK_PRESETS,
+    task_preset_for,
 )
 from ui.callbacks import (
     ALGORITHM_LABELS,
@@ -72,7 +76,8 @@ from ui.callbacks import (
     update_flag_state,
 )
 from ui.state import FLAG_STATE_CHOICES, ChartSettings, ModelConfig, with_config
-from ui.numeric import ClippedNumber, ClippedSlider
+from ui.numeric import ClippedNumber, ClippedSlider, PortableImage
+from runtime.backend import is_lite
 from visualization.rendering import MOST_VISITED_FLAG_STATES, REWARD_RATE_STEPS
 
 
@@ -127,6 +132,61 @@ ALGORITHM_FAMILIES = {
     "non_bayesian": (ALGORITHM_UCBVI, "rmax"),
     "model_free": tuple(name for name in MODEL_FREE_AGENTS if name != "rmax"),
 }
+def _sync_task_preset(environment, big, river_size, p_right, reward_left, reward_right,
+                      river_mode, any_successor, ocean_size, ocean_seed, reward_mean, neighbors,
+                      stochastic, proper):
+    if environment == ENVIRONMENT_RIVERSWIM and (
+        p_right != DEFAULT_RIVER_SWIM_OPTIONS["p_right"]
+        or reward_left != DEFAULT_RIVER_SWIM_OPTIONS["reward_left"]
+        or reward_right != DEFAULT_RIVER_SWIM_OPTIONS["reward_right"]
+        or river_mode != "Continuing" or not any_successor
+    ):
+        return "custom"
+    if environment == ENVIRONMENT_OCEANSWIM and (
+        ocean_seed != DEFAULT_OCEAN_SWIM_OPTIONS["mdp_seed"]
+        or reward_mean != DEFAULT_OCEAN_SWIM_OPTIONS["reward_prior_mean"] or not neighbors
+    ):
+        return "custom"
+    if environment == ENVIRONMENT_DEARDEN and not big and stochastic != proper:
+        return "custom"
+    return task_preset_for(environment, big, river_size, ocean_size, stochastic, proper)
+
+
+def _select_task_preset(preset, settings, environment, river_size, p_right, reward_left, reward_right,
+                        river_mode, any_successor, ocean_size, ocean_seed, reward_mean, big):
+    if preset == "custom":
+        return {}
+    task = TASK_PRESETS[preset]
+    environment = task["environment"]
+    big = task.get("big_maze", False)
+    if "n_states" in task:
+        river_size = task["n_states"]
+    if "size" in task:
+        ocean_size = task["size"]
+    updates = dict(zip(environment_outputs, set_environment(
+        settings, environment, river_size, p_right, reward_left, reward_right,
+        river_mode, any_successor, ocean_size, ocean_seed, reward_mean,
+    ), strict=True))
+    updates.update({
+        environment_dropdown: gr.update(value=environment),
+        big_maze_checkbox: gr.update(value=big, visible=environment == ENVIRONMENT_DEARDEN),
+        river_n_states_slider: gr.update(value=river_size),
+        ocean_size_slider: gr.update(value=ocean_size),
+        gamma_slider: gr.update(value=environment_default_gamma(environment, big)),
+        reward_prior_std_input: gr.update(value=(
+            BIG_MAZE_DEFAULT_REWARD_PRIOR_STD if environment == ENVIRONMENT_DEARDEN and big
+            else DEFAULT_REWARD_PRIOR_STD
+        )),
+    })
+    if environment == ENVIRONMENT_DEARDEN:
+        replication = task.get("replication", False)
+        updates.update({
+            stochastic_reward_checkbox: gr.update(value=not replication, visible=True),
+            proper_reward_prior_input: gr.update(value=not replication),
+        })
+        if replication:
+            updates[paper_cumulative_checkbox] = gr.update(value=False)
+    return updates
 
 
 def _select_algorithm_family(family: str):
@@ -293,6 +353,7 @@ def _replicate_strens_settings(
         paper_run_count_slider: PAPER_RUN_COUNT,
         standard_paper_run_count_state: None,
         paper_cumulative_checkbox: gr.update(value=False),
+        paper_task_preset_dropdown: gr.update(value="dearden_replication"),
         play_btn: gr.update(visible=True),
         pause_btn: gr.update(visible=False),
     })
@@ -393,10 +454,11 @@ INFO_JS = """
 () => {
     let nextId = 0;
     const installHelp = () => {
-        document.querySelectorAll(".info-text:not([popover])").forEach(info => {
+        document.querySelectorAll(".info-text:not([popover]), .block .container .md p:not([popover])").forEach(info => {
+            info.classList.add("info-text");
             const block = info.closest(".block");
             const label = block?.querySelector(
-                '[data-testid="block-info"], .label-text'
+                '[data-testid="block-info"], .label-text, .container > span.has-info'
             )?.textContent.trim() || "this setting";
             info.id = `setting-info-${nextId++}`;
             info.setAttribute("popover", "auto");
@@ -457,7 +519,10 @@ INFO_JS = """
 }
 """
 
-with gr.Blocks(title="Explorations in Posterior Sampling for Reinforcement Learning") as demo:
+with gr.Blocks(
+    title="Explorations in Posterior Sampling for Reinforcement Learning",
+    **({"css": INFO_CSS, "js": INFO_JS} if is_lite() else {}),
+) as demo:
     gr.Markdown(
         "## Explorations in Posterior Sampling for Reinforcement Learning\n"
         "Compare posterior-sampling agents with other RL methods on the Dearden Maze, RiverSwim and OceanSwim."
@@ -856,26 +921,25 @@ $K$ samples.""",
                 with gr.Column(scale=3):
                     with gr.Column() as expected_return_column:
                         expected_return_title = gr.Markdown("### Expected Return Heatmap & Greedy Policy")
-                        combined_out = gr.Image(
+                        combined_out = PortableImage(
                             label="Expected Return Heatmap & Greedy Policy",
                             show_label=False,
                             type="numpy",
                         )
                     with gr.Column() as trajectory_column:
                         trajectory_title = gr.Markdown("### Recent Trajectories and Sampled Expected Returns")
-                        trajectory_out = gr.Image(
+                        trajectory_out = PortableImage(
                             label="Recent Trajectories and Sampled Expected Returns",
                             show_label=False,
                             type="numpy",
                         )
-                    reward_distribution_out = gr.Image(
+                    reward_distribution_out = PortableImage(
                         label="Sampled reward distribution",
-                        alt_text="Histogram of sampled rewards across all state-action pairs.",
                         type="numpy",
                         interactive=False,
                         visible=True,
                     )
-                    movement_heatmap_out = gr.Image(
+                    movement_heatmap_out = PortableImage(
                         label="Action transition heatmaps",
                         interactive=False,
                         type="numpy",
@@ -883,7 +947,7 @@ $K$ samples.""",
                     )
                     initial_title = _learning_curve_title(False, chart_settings_state.value)
                     learning_curve_title = gr.Markdown(f"### {initial_title}")
-                    learning_curve_out = gr.Image(
+                    learning_curve_out = PortableImage(
                         label=initial_title,
                         show_label=False,
                         type="numpy",
@@ -937,12 +1001,21 @@ $K$ samples.""",
                 "RiverSwim and OceanSwim phases are 1,250 steps. "
                 "Progress is saved every 5,000 steps so evaluation can be paused "
                 "and resumed. The results table updates at the end of every phase. "
+                "Completed phases for default settings are cached locally and restored instantly; "
+                "custom settings are not cached. In Gradio Lite, storage is browser-local when available. "
                 "PSRL and BOSS use their default "
                 "sampling settings. Each checked suboption runs "
                 "independently and gets its own results column; unchecked parent methods are excluded."
             )
             with gr.Row():
                 with gr.Column(scale=1):
+                    paper_task_preset_dropdown = gr.Dropdown(
+                        choices=[(preset["label"], name) for name, preset in TASK_PRESETS.items()]
+                        + [("Custom settings", "custom")],
+                        value=DEFAULT_TASK_PRESET,
+                        label="Task preset",
+                        info="Named presets are eligible for precomputation and caching; custom settings are not.",
+                    )
                     paper_run_count_slider = ClippedSlider(
                         1,
                         PAPER_RUN_COUNT,
@@ -1392,6 +1465,30 @@ $K$ samples.""",
     _reset_paper_evaluation, _run_paper_evaluation = _paper_evaluation_callbacks(
         tuple(paper_controls)
     )
+    task_preset_inputs = [
+        environment_dropdown, big_maze_checkbox, river_n_states_slider, river_p_right_input,
+        river_reward_left_input, river_reward_right_input, river_mode_radio,
+        river_any_successor_checkbox, ocean_size_slider, ocean_seed_input,
+        ocean_reward_mean_input, neighbors_only_checkbox, stochastic_reward_checkbox,
+        proper_reward_prior_input,
+    ]
+    def _reset_for_preset(preset, *values):
+        return (gr.skip(), gr.skip()) if preset == "custom" else _reset_paper_evaluation(*values)
+
+    for control, events in (
+        (environment_dropdown, ("input",)), (big_maze_checkbox, ("input",)),
+        (river_n_states_slider, ("release",)), (ocean_size_slider, ("release",)),
+        (river_p_right_input, ("blur", "submit")), (river_reward_left_input, ("blur", "submit")),
+        (river_reward_right_input, ("blur", "submit")), (river_mode_radio, ("input",)),
+        (river_any_successor_checkbox, ("input",)), (ocean_seed_input, ("blur", "submit")),
+        (ocean_reward_mean_input, ("blur", "submit")), (neighbors_only_checkbox, ("input",)),
+        (stochastic_reward_checkbox, ("input",)), (proper_reward_prior_input, ("input",)),
+    ):
+        for event in events:
+            getattr(control, event)(
+                fn=_sync_task_preset, inputs=task_preset_inputs,
+                outputs=[paper_task_preset_dropdown],
+            )
     paper_cumulative_checkbox.change(
         fn=set_paper_cumulative,
         inputs=[paper_cumulative_checkbox, paper_evaluation_state],
@@ -1417,6 +1514,24 @@ $K$ samples.""",
         concurrency_limit=1,
     )
     paper_evaluation_event.then(fn=show_eval_go, outputs=eval_btns, queue=False)
+    paper_task_preset_dropdown.change(
+        fn=_select_task_preset,
+        inputs=[paper_task_preset_dropdown, *environment_inputs, big_maze_checkbox],
+        outputs=list(dict.fromkeys([
+            environment_dropdown, big_maze_checkbox, river_n_states_slider, ocean_size_slider,
+            gamma_slider, reward_prior_std_input, stochastic_reward_checkbox,
+            proper_reward_prior_input, paper_cumulative_checkbox, *environment_outputs,
+        ])),
+    ).then(
+        fn=update_view,
+        inputs=session_inputs,
+        outputs=view_outputs,
+    ).then(
+        fn=_reset_for_preset,
+        inputs=[paper_task_preset_dropdown, *paper_inputs],
+        outputs=[paper_evaluation_state, paper_results_out],
+        cancels=[paper_evaluation_event],
+    )
     pause_paper_evaluation_btn.click(
         fn=stop_paper_evaluation,
         inputs=[paper_evaluation_state],
@@ -1453,6 +1568,7 @@ $K$ samples.""",
             environment_dropdown, algorithm_family_dropdown, posterior_method_dropdown,
             episode_timeout_override_state, standard_reward_prior_std_state,
             paper_run_count_slider, standard_paper_run_count_state, paper_cumulative_checkbox,
+            paper_task_preset_dropdown,
             play_btn, pause_btn,
         ])),
         cancels=[training_event, rollout_event, paper_evaluation_event],

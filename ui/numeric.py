@@ -1,4 +1,11 @@
+import base64
+from io import BytesIO
+
 import gradio as gr
+import numpy as np
+from PIL import Image
+
+from runtime.backend import is_lite
 
 
 def _clip(value: float, minimum: float | None, maximum: float | None) -> float:
@@ -38,4 +45,30 @@ class ClippedSlider(gr.Slider):
     def postprocess(self, value: float | None) -> float:
         return super().postprocess(
             None if value is None else _clip(value, self.minimum, self.maximum)
+        )
+
+
+class PortableImage(gr.Image):
+    """Use inline image data in Lite, where Gradio's file route is unavailable."""
+
+    is_template = True
+
+    def postprocess(self, value):
+        if not is_lite() or value is None:
+            return super().postprocess(value)
+        if isinstance(value, str):
+            if value.startswith("data:"):
+                from gradio.data_classes import ImageData
+                return ImageData(url=value)
+            return super().postprocess(value)
+        if isinstance(value, np.ndarray):
+            value = Image.fromarray(value)
+        if not isinstance(value, Image.Image):
+            return super().postprocess(value)
+        buffer = BytesIO()
+        value.save(buffer, format="PNG")
+        from gradio.data_classes import ImageData
+        return ImageData(
+            url="data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii"),
+            mime_type="image/png",
         )

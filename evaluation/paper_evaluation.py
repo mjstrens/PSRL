@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import math
-from time import thread_time
+import hashlib
+import json
+import sys
+from time import perf_counter
 import numpy as np
 
 from algorithms.bayesian_dp import (
@@ -30,19 +33,41 @@ from training.session import (
     RESAMPLING_BOSS_ORIGINAL,
     RESAMPLING_COUNT_THRESHOLD,
     RESAMPLING_FIXED_INTERVAL,
+    TASK_PRESETS,
     environment_default_gamma,
     init_session,
     posterior_sampling_variant_name,
     riverswim_episode_steps,
+    task_preset_for,
     validate_resampling_options,
 )
 from algorithms.ucbvi import GREEDY_BONUS_SCALE, THEORY_BONUS_SCALE
+from evaluation.cache import EvaluationCache, get_evaluation_cache
 
 PAPER_PHASE_STEPS = 20_000
 PAPER_PHASES = tuple(range(1, 9))
 PAPER_RUN_COUNT = 16
 BIG_MAZE_RUN_COUNT = 4
 PAPER_PROGRESS_INTERVAL = 5_000
+CACHE_PHASES = tuple(range(1, 9))
+CACHE_PHASE_STEPS = {
+    "dearden": 20_000, "big_maze": 60_000, "riverswim": 1_250, "oceanswim": 1_250,
+}
+try:
+    from time import thread_time as _thread_time
+except ImportError:
+    _thread_time = None
+
+
+def thread_time() -> float:
+    if sys.platform == "emscripten":
+        return perf_counter()
+    if _thread_time is not None:
+        try:
+            return _thread_time()
+        except (OSError, NotImplementedError):
+            pass
+    return perf_counter()
 # fixed bonus scale per UCBVI variant
 UCBVI_MODEL_SCALES = {
     "ucbvi_theory": THEORY_BONUS_SCALE,
@@ -113,6 +138,172 @@ MODEL_KEYS = {
         for model in EXTRA_MODELS
     },
 }
+
+
+def _cache_key(config: dict, model: str, allow_nondefault_schedule: bool = False) -> str | None:
+    """Only default effective settings are cacheable; display options are excluded."""
+    if config.get("run_count", 0) < 1:
+        return None
+    river = config.get("river_swim")
+    ocean = config.get("ocean_swim")
+    big = bool(config.get("big_maze")) and not river and ocean is None
+    environment = "riverswim" if river else "oceanswim" if ocean is not None else "big_maze" if big else "dearden"
+    if not allow_nondefault_schedule and (
+        tuple(PAPER_PHASES) != CACHE_PHASES or config.get("phase_length") != CACHE_PHASE_STEPS[environment]
+    ):
+        return None
+    if config.get("phase_length") != _phase_length(big, river, ocean):
+        return None
+    if config.get("gamma") != environment_default_gamma(
+        "dearden" if environment in ("dearden", "big_maze") else environment, big
+    ):
+        return None
+    if config.get("episode_step_limit") != 0:
+        return None
+    reward_std = BIG_MAZE_DEFAULT_REWARD_PRIOR_STD if big else DEFAULT_REWARD_PRIOR_STD
+    key = {"environment": environment, "model": model, "gamma": config["gamma"],
+           "phase_length": config["phase_length"], "phases": tuple(PAPER_PHASES)}
+    if environment == "riverswim":
+        options = {**DEFAULT_RIVER_SWIM_OPTIONS, "p_back": 0.05, **river}
+        if options.get("n_states") not in (6, 20):
+            return None
+        if {**options, "n_states": DEFAULT_RIVER_SWIM_OPTIONS["n_states"]} != {
+            **DEFAULT_RIVER_SWIM_OPTIONS, "p_back": 0.05,
+        }:
+            return None
+        key["environment_options"] = options
+    elif environment == "oceanswim":
+        options = {**DEFAULT_OCEAN_SWIM_OPTIONS, **ocean}
+        if options.get("size") not in (5, 10):
+            return None
+        if any(options.get(name) != value for name, value in DEFAULT_OCEAN_SWIM_OPTIONS.items() if name != "size"):
+            return None
+        if options.get("neighbors_only", config.get("neighbors_only")) is not True:
+            return None
+        for name, default in (
+            ("transition_concentration", DEFAULT_TRANSITION_CONCENTRATION),
+            ("reward_prior_std", DEFAULT_REWARD_PRIOR_STD),
+            ("zero_reward_probability", DEFAULT_ZERO_REWARD_PROBABILITY),
+            ("reward_prior_kappa", DEFAULT_REWARD_PRIOR_KAPPA),
+        ):
+            if options.get(name, config.get(name)) != default:
+                return None
+        proper = options.get("proper_reward_prior", config.get("proper_reward_prior"))
+        if proper not in (True, False):
+            return None
+        key["environment_options"] = {
+            **options, "neighbors_only": True, "transition_concentration": DEFAULT_TRANSITION_CONCENTRATION,
+            "reward_prior_std": DEFAULT_REWARD_PRIOR_STD, "zero_reward_probability": DEFAULT_ZERO_REWARD_PROBABILITY,
+            "reward_prior_kappa": DEFAULT_REWARD_PRIOR_KAPPA, "proper_reward_prior": proper,
+        }
+    else:
+        if config.get("neighbors_only") is not True or config.get("include_wall_states") is not False:
+            return None
+        stochastic = bool(config.get("stochastic_reward"))
+        if big and not stochastic:
+            return None
+        proper = bool(config.get("proper_reward_prior"))
+        if not big and not stochastic and proper:
+            return None
+        key["environment_options"] = {"big_maze": big, "stochastic_reward": stochastic}
+    if model in ("tabular", "pooled", *BOSS_MODELS):
+        if config.get("reward_prior_std") != reward_std or config.get("zero_reward_probability") != DEFAULT_ZERO_REWARD_PROBABILITY:
+            return None
+        if config.get("reward_prior_kappa") != DEFAULT_REWARD_PRIOR_KAPPA:
+            return None
+        key["reward_prior"] = {
+            "std": reward_std, "zero": DEFAULT_ZERO_REWARD_PROBABILITY,
+            "proper": bool(config.get("proper_reward_prior")), "kappa": DEFAULT_REWARD_PRIOR_KAPPA,
+        }
+    if model == "tabular" or model == "boss_tabular":
+        if config.get("transition_concentration") != DEFAULT_TRANSITION_CONCENTRATION:
+            return None
+        key["transition_concentration"] = DEFAULT_TRANSITION_CONCENTRATION
+    if model in ("tabular", "pooled"):
+        if (config.get("posterior_samples") != DEFAULT_POSTERIOR_SAMPLES
+                or config.get("resampling_strategy") != RESAMPLING_FIXED_INTERVAL):
+            return None
+    if model in BOSS_MODELS:
+        if (config.get("boss_posterior_samples") != AUTO_COUNT
+                or config.get("boss_resampling_strategy") != RESAMPLING_BOSS_ORIGINAL
+                or config.get("boss_resampling_threshold") != AUTO_COUNT):
+            return None
+    if model in ("pooled", "boss_pooled"):
+        if (config.get("alpha_shared") != PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED
+                or config.get("alpha_specific") != PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC):
+            return None
+        key["pooled"] = {
+            "shared": PooledStrensBayesianDP.DEFAULT_ALPHA_SHARED,
+            "specific": PooledStrensBayesianDP.DEFAULT_ALPHA_SPECIFIC,
+        }
+    return hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _cache_for(cache):
+    return get_evaluation_cache() if cache is None or cache is True else cache if isinstance(cache, EvaluationCache) else None
+
+
+def _model_statistics(evaluation: dict, model: str) -> tuple[str, str]:
+    if model == "tabular":
+        return "state_action_count_summary", "average_episode_duration_summary"
+    prefix = "pooled" if model == "pooled" else model
+    return f"{prefix}_state_action_count_summary", f"{prefix}_average_episode_duration_summary"
+
+
+def _restore_cached_results(evaluation: dict, cache, allow_nondefault_schedule: bool = False):
+    if cache is None or not cache.enabled:
+        return
+    config = evaluation["config"]
+    keys = {
+        model: _cache_key(config, model, allow_nondefault_schedule)
+        for model in config["models"]
+    }
+    complete = []
+    for model, key in keys.items():
+        if key is None:
+            continue
+        result_key = MODEL_KEYS[model][1]
+        count_key, duration_key = _model_statistics(evaluation, model)
+        latest = None
+        for phase in PAPER_PHASES:
+            for run in range(config["run_count"]):
+                row = cache.get(key, model, run, phase)
+                if row is None:
+                    break
+                evaluation[result_key][phase].append(row["reward"])
+                if latest is None or (run, phase) > latest[:2]:
+                    latest = (run, phase, row)
+        if latest is not None:
+            _, _, row = latest
+            evaluation["cpu_times"][model] = row["cpu_time"]
+            evaluation[count_key] = row["count_summary"]
+            evaluation[duration_key] = row["duration_summary"]
+            evaluation["cached_results"] = True
+    for run in range(config["run_count"]):
+        if all(
+            key is not None and all(cache.get(key, model, run, phase) is not None for phase in PAPER_PHASES)
+            for model, key in keys.items()
+        ):
+            complete.append(run)
+        else:
+            break
+    evaluation["run_index"] = len(complete)
+
+
+def _cached_phase(cache, key: str | None, model: str, run: int, phase: int):
+    return cache.get(key, model, run, phase) if cache is not None and cache.enabled and key is not None else None
+
+
+def _store_cached_phase(evaluation: dict, cache, key: str | None, model: str, run: int, phase: int):
+    if cache is None or not cache.enabled or key is None:
+        return
+    if cache.get(key, model, run, phase) is not None:
+        return
+    count_key, duration_key = _model_statistics(evaluation, model)
+    cache.put(
+        key, model, run, phase, evaluation[MODEL_KEYS[model][1]][phase][-1],
+        evaluation["cpu_times"].get(model), evaluation.get(count_key), evaluation.get(duration_key),
+    )
 
 
 def _normalize_models(models) -> tuple[str, ...]:
@@ -355,6 +546,13 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
     )
     task = ("RiverSwim" if config.get("river_swim") else "OceanSwim" if config.get("ocean_swim")
             else "Big Maze" if config["big_maze"] else "Dearden Maze")
+    preset = task_preset_for(
+        "riverswim" if config.get("river_swim") else "oceanswim" if config.get("ocean_swim") is not None else "dearden",
+        config.get("big_maze", False),
+        (config.get("river_swim") or {}).get("n_states", DEFAULT_RIVER_SWIM_OPTIONS["n_states"]),
+        (config.get("ocean_swim") or {}).get("size", DEFAULT_OCEAN_SWIM_OPTIONS["size"]),
+        config.get("stochastic_reward"), config.get("proper_reward_prior"),
+    )
     lines = [
         f"Progress: {progress or ready}",
         "",
@@ -545,11 +743,15 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
         f"DP value iteration is capped at {DP_MAX_ITERATIONS} sweeps; if it misses "
         f"the {DP_TOLERANCE:g} tolerance, its last iterate is used as an approximation."
     )
+    if preset in TASK_PRESETS:
+        note += f" Task preset: {TASK_PRESETS[preset]['label']}."
     if cumulative:
         note += (
             " Cumulative reward sums completed phases within each run before computing the mean and SE; "
             "a run is included only when all preceding phases are available. The current in-progress phase is excluded."
         )
+    if evaluation.get("cached_results"):
+        note += " Cached default evaluation results were restored from local storage."
     if show_reference:
         note = (
             f"The paper reports {PAPER_RUN_COUNT} independent Maze runs. {note} "
@@ -599,6 +801,7 @@ def reset_paper_evaluation(
     boss_resampling_threshold: int = AUTO_COUNT,
     ocean_swim: dict | None = None,
     cumulative_reward: bool = True,
+    cache: EvaluationCache | bool | None = None,
 ):
     models = _normalize_models(models)
     posterior_samples, resampling_strategy, resampling_threshold = (
@@ -687,6 +890,7 @@ def reset_paper_evaluation(
             )
         },
     }
+    _restore_cached_results(evaluation, _cache_for(cache), cache is not None)
     return evaluation, _paper_results_report(evaluation)
 
 def stop_paper_evaluation(evaluation: dict | None):
@@ -726,6 +930,7 @@ def run_paper_evaluation(
     boss_resampling_threshold: int = AUTO_COUNT,
     ocean_swim: dict | None = None,
     cumulative_reward: bool = True,
+    cache: EvaluationCache | bool | None = None,
 ):
     models = _normalize_models(models)
     posterior_samples, resampling_strategy, resampling_threshold = (
@@ -816,12 +1021,16 @@ def run_paper_evaluation(
             boss_resampling_threshold,
             ocean_swim,
             cumulative_reward,
+            cache,
         )
     else:
         evaluation["config"]["phase_length"] = config["phase_length"]
         evaluation["cumulative_reward"] = bool(cumulative_reward)
 
     cpu_times = evaluation.setdefault("cpu_times", {model: None for model in models})
+    allow_nondefault_schedule = cache is not None
+    cache = _cache_for(cache)
+    cache_keys = {model: _cache_key(config, model, allow_nondefault_schedule) for model in models}
     session_options = dict(
         neighbors_only=neighbors_only,
         include_wall_states=include_wall_states,
@@ -865,25 +1074,43 @@ def run_paper_evaluation(
     }
 
     while evaluation["run_index"] < evaluation["run_count"]:
-        if evaluation[MODEL_KEYS[models[0]][0]] is None:
-            seed = 7 + evaluation["run_index"]
-            for model in models:
-                started = thread_time()
-                evaluation[MODEL_KEYS[model][0]] = init_session(
-                    gamma, seed=seed, **{**session_options, **model_options[model]}
-                )
-                elapsed = thread_time() - started
-                if cpu_times[model] is not None:
-                    cpu_times[model] += elapsed
+        run = evaluation["run_index"]
+        full_cached = {
+            model for model, key in cache_keys.items()
+            if cache is not None and cache.enabled and key is not None
+            and all(cache.get(key, model, run, phase) is not None for phase in PAPER_PHASES)
+        }
+        if len(full_cached) == len(models):
+            evaluation["run_index"] += 1
+            evaluation["phase"] = 1
+            evaluation["phase_steps"] = 0
+            continue
+        seed = 7 + run
+        for model in models:
+            if model in full_cached or evaluation[MODEL_KEYS[model][0]] is not None:
+                continue
+            started = thread_time()
+            evaluation[MODEL_KEYS[model][0]] = init_session(
+                gamma, seed=seed, **{**session_options, **model_options[model]}
+            )
+            elapsed = thread_time() - started
+            if cpu_times[model] is not None:
+                cpu_times[model] += elapsed
 
         phase = evaluation["phase"]
         sessions = {model: evaluation[MODEL_KEYS[model][0]] for model in models}
+        cached_rows = {
+            model: _cached_phase(cache, cache_keys[model], model, run, phase)
+            for model in models
+        }
         while evaluation["phase_steps"] < config["phase_length"]:
             for model in models:
+                if model in full_cached:
+                    continue
                 started = thread_time()
                 step = _advance_training_step(sessions[model])
                 elapsed = thread_time() - started
-                if cpu_times[model] is not None:
+                if cpu_times[model] is not None and cached_rows[model] is None:
                     cpu_times[model] += elapsed
                 evaluation[MODEL_KEYS[model][2]] += step.get("expected_reward", step["reward"])
             evaluation["phase_steps"] += 1
@@ -901,13 +1128,20 @@ def run_paper_evaluation(
 
         for model in models:
             _, results_key, reward_key = MODEL_KEYS[model]
-            evaluation[results_key][phase].append(evaluation[reward_key])
+            if cached_rows[model] is not None:
+                reward = cached_rows[model]["reward"]
+            else:
+                reward = evaluation[reward_key]
+            if len(evaluation[results_key][phase]) <= run:
+                evaluation[results_key][phase].append(reward)
             evaluation[reward_key] = 0.0
         for model, prefix in (
             ("pooled", "pooled_"),
             *((name, f"{name}_") for name in EXTRA_MODELS),
         ):
             if model in sessions:
+                if sessions[model] is None:
+                    continue
                 evaluation[f"{prefix}state_action_count_summary"] = (
                     _state_action_count_summary(sessions[model])
                 )
@@ -918,7 +1152,7 @@ def run_paper_evaluation(
                     "completed_episodes": completed_episodes,
                     "average_steps": average_steps,
                 }
-        if "tabular" in sessions:
+        if "tabular" in sessions and sessions["tabular"] is not None:
             session = sessions["tabular"]
             evaluation["state_action_count_summary"] = _state_action_count_summary(
                 session
@@ -930,6 +1164,8 @@ def run_paper_evaluation(
                 "completed_episodes": completed_episodes,
                 "average_steps": average_steps,
             }
+        for model in models:
+            _store_cached_phase(evaluation, cache, cache_keys[model], model, run, phase)
 
         if phase == max(PAPER_PHASES):
             evaluation["run_index"] += 1

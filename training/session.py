@@ -50,6 +50,35 @@ DEFAULT_OCEAN_SWIM_OPTIONS = {
     "mdp_seed": OceanSwimEnv.DEFAULT_MDP_SEED,
     "reward_prior_mean": OceanSwimEnv.DEFAULT_REWARD_PRIOR_MEAN,
 }
+TASK_PRESETS = {
+    "dearden": {"label": "Dearden Maze (6×7)", "environment": ENVIRONMENT_DEARDEN, "big_maze": False},
+    "dearden_big": {"label": "Big Maze (18×21)", "environment": ENVIRONMENT_DEARDEN, "big_maze": True},
+    "dearden_replication": {"label": "Dearden Maze – Strens replication", "environment": ENVIRONMENT_DEARDEN,
+                            "big_maze": False, "replication": True},
+    "riverswim": {"label": "RiverSwim (6 states)", "environment": ENVIRONMENT_RIVERSWIM, "n_states": 6},
+    "riverswim_big": {"label": "Big RiverSwim (20 states)", "environment": ENVIRONMENT_RIVERSWIM, "n_states": 20},
+    "oceanswim": {"label": "OceanSwim (5×5)", "environment": ENVIRONMENT_OCEANSWIM, "size": 5},
+    "oceanswim_big": {"label": "Big OceanSwim (10×10)", "environment": ENVIRONMENT_OCEANSWIM, "size": 10},
+}
+DEFAULT_TASK_PRESET = "riverswim_big"
+
+
+def task_preset_for(
+    environment: str, big_maze: bool = False, river_size: int | None = None,
+    ocean_size: int | None = None, stochastic_reward: bool | None = None,
+    proper_reward_prior: bool | None = None,
+) -> str:
+    if environment == ENVIRONMENT_DEARDEN:
+        if big_maze:
+            return "dearden_big"
+        return "dearden_replication" if stochastic_reward is False and proper_reward_prior is False else "dearden"
+    if environment == ENVIRONMENT_RIVERSWIM:
+        return next((name for name, preset in TASK_PRESETS.items()
+                     if preset["environment"] == environment and preset.get("n_states") == river_size), "custom")
+    if environment == ENVIRONMENT_OCEANSWIM:
+        return next((name for name, preset in TASK_PRESETS.items()
+                     if preset["environment"] == environment and preset.get("size") == ocean_size), "custom")
+    return "custom"
 
 
 def environment_default_gamma(environment: str, big_maze: bool = False) -> float:

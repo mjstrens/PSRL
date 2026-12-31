@@ -81,6 +81,32 @@ class TabularSessionTests(unittest.TestCase):
 
 
 class ParameterVisibilityTests(unittest.TestCase):
+    def test_named_task_presets_leave_algorithm_controls_available(self):
+        from ui import layout as app
+
+        self.assertEqual(app.paper_task_preset_dropdown.value, "riverswim_big")
+        settings = ChartSettings(environment="riverswim")
+        updates = app._select_task_preset(
+            "oceanswim", settings, "riverswim", 20, 0.35, 0.005, 1.0,
+            "Continuing", True, 10, 42, 0.0, False,
+        )
+        self.assertEqual(settings.environment, "oceanswim")
+        self.assertEqual(settings.ocean_swim["size"], 5)
+        self.assertEqual(updates[app.ocean_size_slider]["value"], 5)
+        self.assertEqual(app._sync_task_preset(
+            "oceanswim", False, 20, 0.35, 0.005, 1.0, "Continuing", True,
+            5, 42, 0.0, True, True, True,
+        ), "oceanswim")
+        self.assertEqual(app._sync_task_preset(
+            "oceanswim", False, 20, 0.35, 0.005, 1.0, "Continuing", True,
+            7, 42, 0.0, True, True, True,
+        ), "custom")
+        self.assertIn(("Greedy limit: bonus = 1e-6", "ucbvi_greedy"),
+                      app.paper_ucbvi_models_group.choices)
+        self.assertTrue(app.paper_psrl_checkbox.value)
+        self.assertEqual(app.river_n_states_slider.value, 20)
+        self.assertEqual(app.ocean_size_slider.value, 10)
+
     def test_any_successor_checkbox_matches_training_and_evaluation(self):
         from ui import layout as app
 

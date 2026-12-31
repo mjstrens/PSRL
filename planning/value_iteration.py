@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import njit
+
+from runtime.backend import njit
 
 DP_TOLERANCE = 1e-2
 DP_MAX_ITERATIONS = 1_000
