@@ -29,6 +29,15 @@ class LiteProofTests(unittest.TestCase):
         self.assertNotIn("numba", requirements)
         self.assertIn("runtime/backend.py", [name for name, _ in source_files()])
 
+    def test_lite_warning_is_hidden_in_native_and_styled_in_browser(self):
+        from ui import layout
+
+        self.assertFalse(layout.training_lite_warning.visible)
+        self.assertFalse(layout.evaluation_lite_warning.visible)
+        self.assertEqual(layout.training_lite_warning.value, f"**{layout.LITE_WARNING}**")
+        self.assertEqual(layout.evaluation_lite_warning.value, layout.training_lite_warning.value)
+        self.assertIn(".lite-warning", layout.INFO_CSS)
+
     def test_numba_adapter_keeps_python_fallback(self):
         def kernel(value):
             return value + 1

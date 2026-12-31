@@ -161,6 +161,7 @@ def _paper_evaluation_callbacks(names):
 DEFAULT_ENVIRONMENT = ENVIRONMENT_RIVERSWIM
 DEFAULT_RIVERSWIM = DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM
 LITE_DEFAULT_RUNS = default_lite_runs() if is_lite() else PAPER_RUN_COUNT
+LITE_WARNING = "WARNING! Browser mode computation will be SLOW: consider downloading the repo."
 ALGORITHM_FAMILIES = {
     ALGORITHM_PSRL: (ALGORITHM_PSRL,),
     "non_bayesian": (ALGORITHM_UCBVI, "rmax"),
@@ -423,6 +424,20 @@ def _posterior_controls_visibility(
 
 
 INFO_CSS = """
+.lite-warning {
+    border: 2px solid #b45309;
+    border-left-width: 6px;
+    border-radius: 0.5rem;
+    background: #fff4d6;
+    padding: 0.75rem 1rem;
+}
+.lite-warning, .lite-warning p, .lite-warning strong {
+    color: #7c2d12;
+}
+.lite-warning p {
+    margin: 0;
+    font-weight: 700;
+}
 .evaluation-suboptions {
     padding-left: 1rem;
 }
@@ -578,6 +593,9 @@ with gr.Blocks(
 
     with gr.Tabs():
         with gr.Tab("Interactive training"):
+            training_lite_warning = gr.Markdown(
+                f"**{LITE_WARNING}**", visible=is_lite(), elem_classes=["lite-warning"],
+            )
             with gr.Accordion(
                 "Why is Posterior Sampling Better than Optimism for Reinforcement Learning?",
                 open=False,
@@ -1040,6 +1058,9 @@ $K$ samples.""",
             )
 
         with gr.Tab("Evaluation"):
+            evaluation_lite_warning = gr.Markdown(
+                f"**{LITE_WARNING}**", visible=is_lite(), elem_classes=["lite-warning"],
+            )
             gr.Markdown(
                 "## Multiple Comparison Runs\n"
                 "By default, run 16 independent paired standard-maze trials (4 for Big Maze) for the selected models "
