@@ -144,14 +144,20 @@ def _load_font(cell_px: int, min_font_size: int = 10):
 def _heatmap_value_font(cell_px: int, labels: list[str], width_ratio: float = 0.62):
     unique_labels = set(labels)
     for size in range(max(8, int(cell_px * 0.3)), 5, -1):
-        font = _font_at_size(size, scalable_fallback=True)
+        try:
+            font = ImageFont.load_default(size=size)
+        except TypeError:
+            font = _font_at_size(size, scalable_fallback=True)
         bounds = [font.getbbox(label) for label in unique_labels]
         if all(
             right - left <= cell_px * width_ratio and bottom - top <= cell_px * 0.27
             for left, top, right, bottom in bounds
         ):
             return font
-    return _font_at_size(6, scalable_fallback=True)
+    try:
+        return ImageFont.load_default(size=6)
+    except TypeError:
+        return _font_at_size(6, scalable_fallback=True)
 
 
 def _heatmap_value_scale(value_grid: np.ndarray, valid_mask: np.ndarray) -> int:
@@ -175,7 +181,7 @@ def _format_heatmap_value(value: float, precision: int = 3) -> str:
         value, precision=precision - 1, unique=False, trim="k",
     )
     mantissa, exponent = scientific.split("e")
-    scientific = f"{mantissa}e{int(exponent)}"
+    scientific = f"{mantissa.rstrip('.')}e{int(exponent)}"
     return scientific if len(scientific) < len(positional) else positional
 
 

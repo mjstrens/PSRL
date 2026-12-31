@@ -347,7 +347,9 @@ class LearningCurveAxisTests(unittest.TestCase):
         font = _heatmap_value_font(64, ["-1.23e-4"])
         self.assertEqual(_fit_heatmap_value(-0.000123, font, 64 * 0.62), "-1.23e-4")
         flag_font = _heatmap_value_font(64, ["-1.23e-4"], width_ratio=0.34)
-        self.assertEqual(_fit_heatmap_value(-0.000123, flag_font, 64 * 0.34), "-1.2e-4")
+        self.assertEqual(_fit_heatmap_value(-0.000123, flag_font, 64 * 0.34), "-1.23e-4")
+        self.assertEqual(_fit_heatmap_value(-0.000123, flag_font, 20), "-1.2e-4")
+        self.assertEqual(_fit_heatmap_value(-0.0001, flag_font, 15), "-1e-4")
 
     def test_movement_count_heatmap_displays_full_integer_counts(self):
         env = DeardenMazeEnv()
