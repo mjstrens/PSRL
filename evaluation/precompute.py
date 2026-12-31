@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 from pathlib import Path
+import sys
 
 from evaluation import paper_evaluation
 from evaluation.cache import EvaluationCache, cache_revision
 from evaluation.paper_evaluation import (
-    BIG_MAZE_RUN_COUNT, MODEL_KEYS, PAPER_MODELS, PAPER_RUN_COUNT,
+    BIG_MAZE_RUN_COUNT, PAPER_MODELS, PAPER_RUN_COUNT,
     _cache_key, reset_paper_evaluation, run_paper_evaluation,
 )
 from training.session import (
@@ -20,8 +22,8 @@ from training.session import (
 )
 
 
-DEFAULT_MODELS = ("tabular", "boss_tabular", "rmax", "double_q")
-DEFAULT_TASKS = ("riverswim", "riverswim_big", "oceanswim", "oceanswim_big")
+DEFAULT_MODELS = PAPER_MODELS
+DEFAULT_TASKS = tuple(name for name, task in TASK_PRESETS.items() if not task.get("big_maze"))
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / "lite" / "precomputed.json"
 
@@ -65,37 +67,94 @@ def _load_existing(path: Path, cache: EvaluationCache):
     return data.get("presets", {}), rows
 
 
+def _job_key(preset: str, model: str, run: int) -> str:
+    options = preset_options(preset, (model,), run + 1)
+    evaluation, _ = reset_paper_evaluation(**options, cache=False)
+    key = _cache_key(evaluation["config"], model, allow_nondefault_schedule=True)
+    if key is None:
+        raise ValueError(f"Preset {preset} is not cacheable with model {model}.")
+    return key
+
+
+def _run_job(job: tuple[str, str, int]) -> list[dict]:
+    preset, model, run = job
+    options = preset_options(preset, (model,), run + 1)
+    cache = EvaluationCache(":memory:")
+    try:
+        evaluation, _ = reset_paper_evaluation(**options, cache=cache)
+        key = _job_key(preset, model, run)
+        # The run index is the seed offset; earlier runs are independent jobs.
+        evaluation["run_index"] = run
+        for evaluation, _ in run_paper_evaluation(evaluation=evaluation, **options, cache=cache):
+            pass
+        rows = []
+        for phase in paper_evaluation.PAPER_PHASES:
+            row = cache.get(key, model, run, phase)
+            if row is None:
+                raise RuntimeError(f"Missing precomputed result: {preset}/{model}/{run}/{phase}")
+            rows.append({
+                "key": key, "model": model, "run": run, "phase": phase,
+                "reward": row["reward"], "cpu_time": None,
+                "count_summary": row.get("count_summary"),
+                "duration_summary": row.get("duration_summary"),
+            })
+        return rows
+    finally:
+        cache.close()
+
+
 def precompute(tasks: tuple[str, ...], models: tuple[str, ...], runs: int | None,
-               output: Path = DEFAULT_OUTPUT, cache_path: Path | None = None) -> dict:
+               output: Path = DEFAULT_OUTPUT, cache_path: Path | None = None,
+               workers: int = 1, progress: bool = False) -> dict:
+    if runs is not None and runs < 1:
+        raise ValueError("runs must be greater than zero.")
+    if workers < 1:
+        raise ValueError("workers must be greater than zero.")
     output.parent.mkdir(parents=True, exist_ok=True)
     cache = EvaluationCache(cache_path or ROOT / ".cache" / "precompute.sqlite3")
     presets, rows = _load_existing(output, cache)
     try:
+        jobs = []
         for preset in tasks:
             options = preset_options(preset, models, runs)
-            evaluation, _ = reset_paper_evaluation(**options, cache=cache)
-            keys = {model: _cache_key(evaluation["config"], model, allow_nondefault_schedule=True) for model in models}
-            if any(key is None for key in keys.values()):
-                raise ValueError(f"Preset {preset} is not cacheable with the selected models.")
-            for evaluation, _ in run_paper_evaluation(evaluation=evaluation, **options, cache=cache):
-                pass
             for model in models:
+                key = _job_key(preset, model, 0)
                 for run in range(options["run_count"]):
-                    for phase in paper_evaluation.PAPER_PHASES:
-                        row = cache.get(keys[model], model, run, phase)
-                        if row is None:
-                            raise RuntimeError(f"Missing precomputed result: {preset}/{model}/{run}/{phase}")
-                        rows[(keys[model], model, run, phase)] = {
-                            "key": keys[model], "model": model, "run": run, "phase": phase,
-                            "reward": row["reward"], "cpu_time": None,
-                            "count_summary": row.get("count_summary"),
-                            "duration_summary": row.get("duration_summary"),
-                        }
+                    existing = [cache.get(key, model, run, phase) for phase in paper_evaluation.PAPER_PHASES]
+                    if all(row is not None for row in existing):
+                        for phase, row in zip(paper_evaluation.PAPER_PHASES, existing):
+                            rows[(key, model, run, phase)] = {
+                                "key": key, "model": model, "run": run, "phase": phase,
+                                "reward": row["reward"], "cpu_time": None,
+                                "count_summary": row.get("count_summary"),
+                                "duration_summary": row.get("duration_summary"),
+                            }
+                    else:
+                        jobs.append((preset, model, run))
             previous = presets.get(preset, {"models": [], "runs": 0})
             presets[preset] = {
                 "models": sorted(set(previous["models"]) | set(models)),
                 "runs": max(previous["runs"], options["run_count"]),
             }
+
+        def collect(results):
+            for row in results:
+                cache.put(row["key"], row["model"], row["run"], row["phase"], row["reward"],
+                          row["cpu_time"], row["count_summary"], row["duration_summary"])
+                rows[(row["key"], row["model"], row["run"], row["phase"])] = row
+
+        if jobs and workers > 1:
+            with ProcessPoolExecutor(max_workers=workers) as executor:
+                futures = {executor.submit(_run_job, job): job for job in jobs}
+                for index, future in enumerate(as_completed(futures), 1):
+                    collect(future.result())
+                    if progress:
+                        print(f"Precomputed {index}/{len(jobs)}: {futures[future]}", file=sys.stderr, flush=True)
+        else:
+            for index, job in enumerate(jobs, 1):
+                collect(_run_job(job))
+                if progress:
+                    print(f"Precomputed {index}/{len(jobs)}: {job}", file=sys.stderr, flush=True)
         data = {"revision": cache_revision(), "presets": presets,
                 "rows": [rows[key] for key in sorted(rows)]}
         output.write_text(json.dumps(data, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -106,16 +165,19 @@ def precompute(tasks: tuple[str, ...], models: tuple[str, ...], runs: int | None
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tasks", default=",".join(DEFAULT_TASKS), help="Comma-separated preset names, or all.")
+    parser.add_argument("--tasks", default=",".join(DEFAULT_TASKS), help="Comma-separated preset names, or all (excludes Big Maze).")
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS), help="Comma-separated models, or all.")
     parser.add_argument("--runs", type=int, help="Override the preset's default run count.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--cache", type=Path)
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes (default: 1).")
     args = parser.parse_args()
-    tasks = tuple(TASK_PRESETS) if args.tasks == "all" else tuple(args.tasks.split(","))
+    tasks = DEFAULT_TASKS if args.tasks == "all" else tuple(args.tasks.split(","))
     models = PAPER_MODELS if args.models == "all" else tuple(args.models.split(","))
     unknown = set(tasks) - set(TASK_PRESETS)
     if unknown:
         parser.error(f"Unknown task presets: {sorted(unknown)}")
-    data = precompute(tasks, models, args.runs, args.output, args.cache)
+    if args.workers < 1 or args.runs is not None and args.runs < 1:
+        parser.error("workers and runs must be greater than zero")
+    data = precompute(tasks, models, args.runs, args.output, args.cache, args.workers, progress=True)
     print(f"Wrote {len(data['rows'])} precomputed phase results to {args.output}")

@@ -77,6 +77,7 @@ from ui.callbacks import (
 )
 from ui.state import FLAG_STATE_CHOICES, ChartSettings, ModelConfig, with_config
 from ui.numeric import ClippedNumber, ClippedSlider, PortableImage
+from ui.evaluation import available_paper_runs, default_lite_runs, lite_message, lite_run_limit
 from runtime.backend import is_lite
 from visualization.rendering import MOST_VISITED_FLAG_STATES, REWARD_RATE_STEPS
 
@@ -115,18 +116,50 @@ def _paper_evaluation_callbacks(names):
             "ocean_swim": _ocean_swim_spec(settings),
         }
 
-    def reset(*values):
-        return reset_paper_evaluation(**options(values))
+    def reset(*values, preserve=False):
+        selected = options(values)
+        if not is_lite():
+            return reset_paper_evaluation(**selected)
+        available = available_paper_runs(selected)
+        requested = selected["run_count"] if preserve else None
+        limit = lite_run_limit(available, requested)
+        evaluation, report = reset_paper_evaluation(**{
+            **selected, "run_count": limit or 1,
+            "models": selected["models"] or ("tabular",),
+        })
+        if not available:
+            evaluation["lite_no_runs"] = lite_message(selected)
+            report = evaluation["lite_no_runs"]
+        return evaluation, report, gr.update(
+            minimum=1 if available else 0, maximum=max(1, available), value=limit,
+            interactive=available > 1,
+        )
 
     def run(*values):
         *values, evaluation = values
-        yield from run_paper_evaluation(evaluation=evaluation, **options(values))
+        selected = options(values)
+        if not is_lite():
+            yield from run_paper_evaluation(evaluation=evaluation, **selected)
+            return
+        available = available_paper_runs(selected)
+        if not available:
+            evaluation, report, _ = reset(*values, preserve=True)
+            yield evaluation, report
+            return
+        selected["run_count"] = lite_run_limit(available, selected["run_count"])
+        evaluation, _ = reset_paper_evaluation(**selected)
+        if evaluation["run_index"] < evaluation["run_count"]:
+            evaluation["lite_no_runs"] = lite_message(selected)
+            yield evaluation, evaluation["lite_no_runs"]
+            return
+        yield from run_paper_evaluation(evaluation=evaluation, **selected)
 
-    return reset, run
+    return reset, run, lambda *values: reset(*values, preserve=True)
 
 
 DEFAULT_ENVIRONMENT = ENVIRONMENT_RIVERSWIM
 DEFAULT_RIVERSWIM = DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM
+LITE_DEFAULT_RUNS = default_lite_runs() if is_lite() else PAPER_RUN_COUNT
 ALGORITHM_FAMILIES = {
     ALGORITHM_PSRL: (ALGORITHM_PSRL,),
     "non_bayesian": (ALGORITHM_UCBVI, "rmax"),
@@ -157,6 +190,8 @@ def _select_task_preset(preset, settings, environment, river_size, p_right, rewa
     if preset == "custom":
         return {}
     task = TASK_PRESETS[preset]
+    if is_lite() and task.get("big_maze"):
+        raise gr.Error("Big Maze is unavailable in Gradio Lite.")
     environment = task["environment"]
     big = task.get("big_maze", False)
     if "n_states" in task:
@@ -169,7 +204,9 @@ def _select_task_preset(preset, settings, environment, river_size, p_right, rewa
     ), strict=True))
     updates.update({
         environment_dropdown: gr.update(value=environment),
-        big_maze_checkbox: gr.update(value=big, visible=environment == ENVIRONMENT_DEARDEN),
+        big_maze_checkbox: gr.update(
+            value=big, visible=environment == ENVIRONMENT_DEARDEN and not is_lite(),
+        ),
         river_n_states_slider: gr.update(value=river_size),
         ocean_size_slider: gr.update(value=ocean_size),
         gamma_slider: gr.update(value=environment_default_gamma(environment, big)),
@@ -327,7 +364,7 @@ def _replicate_strens_settings(
         algorithm_dropdown: _select_algorithm_family(ALGORITHM_PSRL),
         posterior_method_dropdown: gr.update(value="Thompson", visible=True),
         posterior_model_dropdown: gr.update(value="tabular", visible=True),
-        big_maze_checkbox: gr.update(value=False, visible=True),
+        big_maze_checkbox: gr.update(value=False, visible=not is_lite()),
         stochastic_reward_checkbox: gr.update(value=False, visible=True),
         neighbors_only_checkbox: gr.update(value=True, visible=True, interactive=True),
         include_wall_states_checkbox: gr.update(value=False, visible=True),
@@ -350,7 +387,7 @@ def _replicate_strens_settings(
         reward_prior_kappa_input: gr.update(value=DEFAULT_REWARD_PRIOR_KAPPA, visible=False),
         episode_timeout_override_state: None,
         standard_reward_prior_std_state: None,
-        paper_run_count_slider: PAPER_RUN_COUNT,
+        paper_run_count_slider: LITE_DEFAULT_RUNS,
         standard_paper_run_count_state: None,
         paper_cumulative_checkbox: gr.update(value=False),
         paper_task_preset_dropdown: gr.update(value="dearden_replication"),
@@ -715,7 +752,8 @@ $K$ samples.""",
                             )
                         big_maze_checkbox = gr.Checkbox(
                             value=False,
-                            visible=not DEFAULT_RIVERSWIM,
+                            visible=not DEFAULT_RIVERSWIM and not is_lite(),
+                            interactive=not is_lite(),
                             label="Big Maze (18×21)",
                             info=(
                                 "Split each original cell into 3×3 cells. Requires "
@@ -1002,7 +1040,9 @@ $K$ samples.""",
                 "Progress is saved every 5,000 steps so evaluation can be paused "
                 "and resumed. The results table updates at the end of every phase. "
                 "Completed phases for default settings are cached locally and restored instantly; "
-                "custom settings are not cached. In Gradio Lite, storage is browser-local when available. "
+                "custom settings are not cached. In Gradio Lite, only precomputed runs are available; "
+                "the repetition limit follows the selected methods, and Big Maze is unavailable. "
+                "New evaluation runs are disabled; interactive training remains available for other environments. "
                 "PSRL and BOSS use their default "
                 "sampling settings. Each checked suboption runs "
                 "independently and gets its own results column; unchecked parent methods are excluded."
@@ -1010,19 +1050,25 @@ $K$ samples.""",
             with gr.Row():
                 with gr.Column(scale=1):
                     paper_task_preset_dropdown = gr.Dropdown(
-                        choices=[(preset["label"], name) for name, preset in TASK_PRESETS.items()]
-                        + [("Custom settings", "custom")],
+                        choices=[
+                            (preset["label"], name) for name, preset in TASK_PRESETS.items()
+                            if not (is_lite() and preset.get("big_maze"))
+                        ] + [("Custom settings", "custom")],
                         value=DEFAULT_TASK_PRESET,
                         label="Task preset",
                         info="Named presets are eligible for precomputation and caching; custom settings are not.",
                     )
                     paper_run_count_slider = ClippedSlider(
-                        1,
+                        0 if is_lite() else 1,
                         PAPER_RUN_COUNT,
-                        value=PAPER_RUN_COUNT,
+                        value=LITE_DEFAULT_RUNS,
                         step=1,
                         label="Independent runs",
-                        info="The paper used 16 standard-maze runs; Big Maze defaults to 4.",
+                        interactive=not is_lite() or LITE_DEFAULT_RUNS > 1,
+                        info=(
+                            "Defaults to all precomputed runs for the selected methods; cannot be increased in Lite."
+                            if is_lite() else "The paper used 16 standard-maze runs; Big Maze defaults to 4."
+                        ),
                     )
                     paper_cumulative_checkbox = gr.Checkbox(
                         value=True,
@@ -1424,7 +1470,8 @@ $K$ samples.""",
         river_n_states_slider, episode_timeout_slider, gamma_slider,
         zero_reward_probability_input, paper_run_count_slider, ocean_size_slider,
     ):
-        control.release(fn=lambda value: value, inputs=[control], outputs=[control])
+        if control is not paper_run_count_slider or not is_lite():
+            control.release(fn=lambda value: value, inputs=[control], outputs=[control])
     paper_controls = {
         "gamma": gamma_slider,
         "neighbors_only": neighbors_only_checkbox,
@@ -1462,9 +1509,12 @@ $K$ samples.""",
             outputs=[children],
         )
     paper_inputs = list(paper_controls.values())
-    _reset_paper_evaluation, _run_paper_evaluation = _paper_evaluation_callbacks(
+    _reset_paper_evaluation, _run_paper_evaluation, _change_paper_run_count = _paper_evaluation_callbacks(
         tuple(paper_controls)
     )
+    paper_reset_outputs = [paper_evaluation_state, paper_results_out]
+    if is_lite():
+        paper_reset_outputs.append(paper_run_count_slider)
     task_preset_inputs = [
         environment_dropdown, big_maze_checkbox, river_n_states_slider, river_p_right_input,
         river_reward_left_input, river_reward_right_input, river_mode_radio,
@@ -1473,7 +1523,15 @@ $K$ samples.""",
         proper_reward_prior_input,
     ]
     def _reset_for_preset(preset, *values):
-        return (gr.skip(), gr.skip()) if preset == "custom" else _reset_paper_evaluation(*values)
+        if preset == "custom":
+            return (gr.skip(),) * len(paper_reset_outputs)
+        return _reset_paper_evaluation(*values)
+
+    def _set_paper_cumulative(cumulative, evaluation):
+        if is_lite() and evaluation is not None and evaluation.get("lite_no_runs"):
+            evaluation["cumulative_reward"] = bool(cumulative)
+            return evaluation, evaluation["lite_no_runs"]
+        return set_paper_cumulative(cumulative, evaluation)
 
     for control, events in (
         (environment_dropdown, ("input",)), (big_maze_checkbox, ("input",)),
@@ -1490,15 +1548,37 @@ $K$ samples.""",
                 outputs=[paper_task_preset_dropdown],
             )
     paper_cumulative_checkbox.change(
-        fn=set_paper_cumulative,
+        fn=_set_paper_cumulative,
         inputs=[paper_cumulative_checkbox, paper_evaluation_state],
         outputs=[paper_evaluation_state, paper_results_out],
         queue=False,
     )
+    if is_lite():
+        paper_run_count_slider.release(
+            fn=_change_paper_run_count, inputs=paper_inputs, outputs=paper_reset_outputs,
+        )
+        for control in (
+            gamma_slider, neighbors_only_checkbox, include_wall_states_checkbox, reward_prior_std_input,
+            zero_reward_probability_input, episode_timeout_slider, tabular_concentration_input,
+            pooled_shared_concentration_input, pooled_local_concentration_input,
+            proper_reward_prior_input, reward_prior_kappa_input,
+            stochastic_reward_checkbox, paper_psrl_checkbox, paper_psrl_models_group,
+            paper_boss_checkbox, paper_boss_models_group, paper_ucbvi_checkbox, paper_ucbvi_models_group,
+            paper_rmax_checkbox, paper_model_free_group,
+        ):
+            if isinstance(control, ClippedNumber):
+                for event_name in ("blur", "submit"):
+                    _number_commit(control, event_name).then(
+                        fn=_reset_paper_evaluation, inputs=paper_inputs, outputs=paper_reset_outputs,
+                    )
+            elif isinstance(control, ClippedSlider):
+                control.release(fn=_reset_paper_evaluation, inputs=paper_inputs, outputs=paper_reset_outputs)
+            else:
+                control.change(fn=_reset_paper_evaluation, inputs=paper_inputs, outputs=paper_reset_outputs)
     demo.load(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
-        outputs=[paper_evaluation_state, paper_results_out],
+        outputs=paper_reset_outputs,
     )
     eval_btns = [paper_evaluation_btn, pause_paper_evaluation_btn]
     show_eval_pause = lambda: (gr.Button(visible=False), gr.Button(visible=True))
@@ -1529,7 +1609,7 @@ $K$ samples.""",
     ).then(
         fn=_reset_for_preset,
         inputs=[paper_task_preset_dropdown, *paper_inputs],
-        outputs=[paper_evaluation_state, paper_results_out],
+        outputs=paper_reset_outputs,
         cancels=[paper_evaluation_event],
     )
     pause_paper_evaluation_btn.click(
@@ -1541,13 +1621,13 @@ $K$ samples.""",
     reset_paper_evaluation_btn.click(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
-        outputs=[paper_evaluation_state, paper_results_out],
+        outputs=paper_reset_outputs,
         cancels=[paper_evaluation_event],
     ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     environment_select_event.then(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
-        outputs=[paper_evaluation_state, paper_results_out],
+        outputs=paper_reset_outputs,
         cancels=[paper_evaluation_event],
     ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     big_maze_select_event.then(
@@ -1558,7 +1638,7 @@ $K$ samples.""",
     ).then(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
-        outputs=[paper_evaluation_state, paper_results_out],
+        outputs=paper_reset_outputs,
     ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     replicate_strens_btn.click(
         fn=_replicate_strens_settings,
@@ -1584,7 +1664,7 @@ $K$ samples.""",
     ).then(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
-        outputs=[paper_evaluation_state, paper_results_out],
+        outputs=paper_reset_outputs,
     ).then(fn=show_eval_go, outputs=eval_btns, queue=False)
     reset_input_types = (
         gr.Checkbox, gr.CheckboxGroup, gr.Dropdown, gr.Number,
@@ -1627,5 +1707,5 @@ $K$ samples.""",
     ).then(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
-        outputs=[paper_evaluation_state, paper_results_out],
+        outputs=paper_reset_outputs,
     )

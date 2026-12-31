@@ -6,6 +6,10 @@ import numpy as np
 from lite.build import build_page, source_files
 from runtime import backend
 from ui.numeric import PortableImage
+from ui.evaluation import BIG_MAZE_LITE, NO_LITE_RUNS, available_paper_runs, lite_message, lite_run_limit
+from evaluation.cache import EvaluationCache
+from evaluation.paper_evaluation import PAPER_PHASES, _cache_key, reset_paper_evaluation
+from evaluation.precompute import preset_options
 
 
 class LiteProofTests(unittest.TestCase):
@@ -39,6 +43,66 @@ class LiteProofTests(unittest.TestCase):
             result = image.postprocess(values)
         self.assertTrue(result.url.startswith("data:image/png;base64,"))
         self.assertIsNone(result.path)
+
+    def test_lite_limits_runs_to_complete_cached_columns(self):
+        options = preset_options("riverswim_big", ("tabular", "boss_tabular"), 1)
+        cache = EvaluationCache(":memory:", revision="test")
+        self.addCleanup(cache.close)
+        keys = {}
+        for model in options["models"]:
+            evaluation, _ = reset_paper_evaluation(**{**options, "models": (model,)}, cache=False)
+            keys[model] = _cache_key(evaluation["config"], model)
+        for phase in PAPER_PHASES:
+            cache.put(keys["tabular"], "tabular", 0, phase, 1.0)
+            cache.put(keys["boss_tabular"], "boss_tabular", 0, phase, 1.0)
+            cache.put(keys["tabular"], "tabular", 1, phase, 2.0)
+        self.assertEqual(available_paper_runs(options, cache), 1)
+        for phase in PAPER_PHASES:
+            cache.put(keys["boss_tabular"], "boss_tabular", 1, phase, 2.0)
+        self.assertEqual(available_paper_runs(options, cache), 2)
+        self.assertEqual(lite_run_limit(2, 16), 2)
+        self.assertEqual(lite_run_limit(2, 1), 1)
+        self.assertEqual(lite_run_limit(0, 16), 0)
+        self.assertEqual(available_paper_runs({**options, "big_maze": True, "river_swim": None}, cache), 0)
+        self.assertEqual(lite_message({"big_maze": True}), BIG_MAZE_LITE)
+
+    def test_lite_evaluation_callbacks_never_start_uncached_runs(self):
+        from ui import layout
+
+        values = {name: control.value for name, control in layout.paper_controls.items()}
+        values.update(psrl_enabled=True, psrl_models=["tabular"], boss_enabled=False,
+                      ucbvi_enabled=False, rmax_enabled=False, model_free=[], run_count=16)
+        args = [values[name] for name in layout.paper_controls]
+        cache = EvaluationCache(":memory:", revision="test")
+        self.addCleanup(cache.close)
+        options = preset_options("riverswim_big", ("tabular",), 1)
+        evaluation, _ = reset_paper_evaluation(**options, cache=False)
+        key = _cache_key(evaluation["config"], "tabular")
+        with patch("ui.layout.is_lite", return_value=True), \
+                patch("ui.evaluation.get_evaluation_cache", return_value=cache):
+            empty, report, slider = layout._reset_paper_evaluation(*args)
+            self.assertEqual(report, NO_LITE_RUNS)
+            self.assertEqual(slider["value"], 0)
+            with patch("ui.layout.run_paper_evaluation", side_effect=AssertionError("uncached run started")):
+                result = list(layout._run_paper_evaluation(*args, empty))
+            self.assertEqual(result[0][1], NO_LITE_RUNS)
+            for phase in PAPER_PHASES:
+                cache.put(key, "tabular", 0, phase, 3.0)
+            cached, _, slider = layout._reset_paper_evaluation(*args)
+            self.assertEqual(slider["value"], 1)
+            self.assertEqual(cached["run_index"], 1)
+            with patch("evaluation.paper_evaluation._advance_training_step", side_effect=AssertionError("cached run restarted")):
+                result = list(layout._run_paper_evaluation(*args, cached))
+            self.assertEqual(result[-1][0]["run_count"], 1)
+
+    def test_lite_blocks_big_maze_training(self):
+        import gradio as gr
+        from ui.callbacks import reset_agent
+        from ui.state import ModelConfig
+
+        with patch("ui.callbacks.is_lite", return_value=True):
+            with self.assertRaisesRegex(gr.Error, "Big Maze is unavailable"):
+                reset_agent(ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0, big_maze=True))
 
 
 if __name__ == "__main__":

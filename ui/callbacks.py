@@ -15,6 +15,7 @@ from algorithms.bayesian_dp import (
 from algorithms.pooled_mdp import PooledStrensBayesianDP
 from algorithms.ucbvi import DEFAULT_BONUS_SCALE, resolve_bonus_scale
 from environments.oceanswim import OceanSwimEnv
+from runtime.backend import is_lite
 from training.loop import (
     _average_episode_duration_statistics,
     _advance_training_step,
@@ -64,6 +65,11 @@ ALGORITHM_LABELS = {
     "double_q": "Double Q-learning (van Hasselt 2010)",
     "delayed_q": "Delayed Q-learning (Strehl et al. 2006)",
 }
+
+
+def _ensure_lite_environment(config: ModelConfig):
+    if is_lite() and config.big_maze:
+        raise gr.Error("Big Maze is unavailable in Gradio Lite.")
 
 
 def _environment_options(settings: "ChartSettings | None") -> dict:
@@ -250,7 +256,9 @@ def set_environment(
     return (
         gr.update(visible=river),
         gr.update(visible=ocean),
-        *(gr.update(visible=not river and not ocean) for _ in range(2)),
+        gr.update(visible=False, value=False, interactive=False) if is_lite()
+        else gr.update(visible=not river and not ocean),
+        gr.update(visible=not river and not ocean),
         gr.update(visible=not river),
         *(gr.update(visible=not river and not ocean) for _ in range(2)),
         gr.update(visible=show_episode_timeout),
@@ -377,6 +385,7 @@ def _average_episode_duration_summary(session: dict) -> str:
     )
 
 def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None):
+    _ensure_lite_environment(config)
     new_session = _new_session(config, chart_settings)
     with _chart_lock(chart_settings):
         combined_img, trajectory_img, learning_curve = _visible_charts(
@@ -447,6 +456,7 @@ def run_training(
     session: dict | None,
     chart_settings: ChartSettings | None = None,
 ):
+    _ensure_lite_environment(config)
     if _session_needs_reset(session, config, chart_settings):
         session = _new_session(config, chart_settings)
         yield (session, gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), None)
@@ -531,6 +541,7 @@ def run_rollout(
     session: dict | None,
     chart_settings: ChartSettings | None = None,
 ):
+    _ensure_lite_environment(config)
     if _session_needs_reset(session, config, chart_settings):
         session = _new_session(config, chart_settings)
 
@@ -638,6 +649,7 @@ def select_big_maze(
     standard_reward_prior_std: float | None = None,
     chart_settings: ChartSettings | None = None,
 ):
+    _ensure_lite_environment(config)
     if config.big_maze:
         if session is None or not session.get("big_maze", False):
             standard_reward_prior_std = config.reward_prior_std

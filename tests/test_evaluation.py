@@ -13,6 +13,11 @@ from training.session import (
 
 
 class PaperEvaluationTests(unittest.TestCase):
+    def setUp(self):
+        self.cache_patch = patch("evaluation.paper_evaluation.get_evaluation_cache", return_value=None)
+        self.cache_patch.start()
+        self.addCleanup(self.cache_patch.stop)
+
     def test_evaluation_table_bold_values_keep_the_table_font_size(self):
         from ui import layout
 
