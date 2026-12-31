@@ -31,6 +31,8 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Run Python tests
         run: python -m unittest discover -s tests
+      - name: Precompute default swim presets
+        run: python -m evaluation.precompute --tasks riverswim,riverswim_big,oceanswim,oceanswim_big --runs 2
       - name: Build Gradio Lite
         run: python lite/build.py
       - name: Smoke-test the static site

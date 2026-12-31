@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from evaluation.cache import EvaluationCache
+from evaluation.cache import EvaluationCache, cache_revision
 from evaluation.paper_evaluation import _cache_key, reset_paper_evaluation, run_paper_evaluation
 
 
@@ -50,6 +50,22 @@ class EvaluationCacheTests(unittest.TestCase):
             self.assertEqual(json.loads(next(iter(storage.data.values())))["revision"], "browser")
             reopened = EvaluationCache(revision="browser")
             self.assertEqual(reopened.get("key", "double_q", 0, 1)["reward"], 4.0)
+
+    def test_revision_is_identical_for_checkout_and_browser_line_endings(self):
+        root = self.path.parent
+        (root / "evaluation").mkdir()
+        (root / "requirements.txt").write_bytes(b"numpy\n")
+        source = root / "evaluation" / "example.py"
+        source.write_bytes(b"first\nsecond\n")
+        with patch("evaluation.cache.ROOT", root):
+            original = cache_revision()
+            source.write_bytes(b"first\r\nsecond\r\n")
+            (root / "requirements.txt").write_bytes(b"numpy\r\n")
+            self.assertEqual(cache_revision(), original)
+            source.write_bytes(b"first\nsecond")
+            self.assertEqual(cache_revision(), original)
+            source.write_bytes(b"first\nchanged\n")
+            self.assertNotEqual(cache_revision(), original)
 
     def test_only_default_environment_and_algorithm_settings_are_cacheable(self):
         parameters = (0.99, True, False, 0.1, 0.0, 0, 1)

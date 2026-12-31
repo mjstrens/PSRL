@@ -5,10 +5,13 @@ from html import escape
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sys
 import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from evaluation.cache import cache_revision
 OUTPUT = ROOT / "lite" / "site"
 PACKAGES = ("runtime", "algorithms", "environments", "evaluation", "planning", "training", "ui", "visualization")
 LITE_VERSION = "5.45.0"
@@ -24,6 +27,7 @@ PINS = {
 
 
 def source_files():
+    yield "requirements.txt", (ROOT / "requirements.txt").read_text(encoding="utf-8")
     for package in PACKAGES:
         for path in sorted((ROOT / package).glob("*.py")):
             yield path.relative_to(ROOT).as_posix(), path.read_text(encoding="utf-8")
@@ -62,9 +66,12 @@ def build_page(entrypoint: str) -> str:
         ("app.py", (ROOT / "lite" / entrypoint).read_text(encoding="utf-8"), True),
         *((name, source, False) for name, source in source_files()),
     ]
+    precomputed = ROOT / "lite" / "precomputed.json"
+    if precomputed.is_file():
+        files.append(("precomputed.json", precomputed.read_text(encoding="utf-8"), False))
     tags = "\n".join(
-        f'<gradio-file name="{escape(name, quote=True)}"{" entrypoint" if main else ""}>\n'
-        f"{escape(source, quote=False)}\n</gradio-file>"
+        f'<gradio-file name="{escape(name, quote=True)}"{" entrypoint" if main else ""}>'
+        f"{escape(source, quote=False)}</gradio-file>"
         for name, source, main in files
     )
     requirements = (ROOT / "lite" / "requirements.txt").read_text(encoding="utf-8").strip()
@@ -109,6 +116,11 @@ await import("https://cdn.jsdelivr.net/npm/@gradio/lite@{LITE_VERSION}/dist/lite
 
 def build(output: Path = OUTPUT):
     output.mkdir(parents=True, exist_ok=True)
+    precomputed = ROOT / "lite" / "precomputed.json"
+    if precomputed.is_file():
+        data = json.loads(precomputed.read_text(encoding="utf-8"))
+        if data.get("revision") != cache_revision():
+            raise ValueError("Precomputed results are stale; rerun evaluation.precompute.")
     for stale in ("gradio-5.45.0-cp312-none-any.whl", "gradio_client-1.13.0-py3-none-any.whl",
                   ".wheel-patch-version"):
         (output / stale).unlink(missing_ok=True)
@@ -122,6 +134,8 @@ def build(output: Path = OUTPUT):
                 destination.write_bytes(response.read())
     (output / "index.html").write_text(build_page("entrypoint.py"), encoding="utf-8")
     (output / "poc.html").write_text(build_page("poc.py"), encoding="utf-8")
+    if precomputed.is_file():
+        (output / "precomputed.json").write_bytes(precomputed.read_bytes())
     return output
 
 

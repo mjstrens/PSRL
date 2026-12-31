@@ -1,9 +1,9 @@
 """Portable, versioned storage for default evaluation phase results.
 
 Native runs use a SQLite file under .cache; PSRL_EVALUATION_CACHE can override
-the path or disable it with "off". Gradio Lite uses browser localStorage: a
-serialized SQLite database when supported, otherwise JSON. No live agent or
-RNG state is serialized.
+the path or disable it with "off". Gradio Lite uses browser IndexedDB when
+available. Published default results are a read-only fallback. No live agent
+or RNG state is serialized.
 """
 
 from __future__ import annotations
@@ -35,15 +35,13 @@ CACHE_VERSION = 1
 BROWSER_KEY = "psrl-evaluation-cache"
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_FILES = (
-    "app.py",
     "requirements.txt",
     "evaluation/*.py",
     "algorithms/*.py",
     "environments/*.py",
     "planning/*.py",
     "training/*.py",
-    "ui/*.py",
-    "visualization/*.py",
+    "runtime/*.py",
 )
 
 
@@ -63,6 +61,9 @@ def cache_revision() -> str:
         except OSError:
             continue
         digest.update(path.relative_to(ROOT).as_posix().encode())
+        content = content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        if path.suffix == ".py":
+            content = content.strip(b" \t\n")
         digest.update(content)
     return digest.hexdigest()
 
@@ -124,6 +125,7 @@ class IndexedDBStorage:
 
 
 _browser_storage_instance = None
+_static_results = {}
 
 
 def _browser_storage():
@@ -154,10 +156,36 @@ async def initialize_browser_cache():
     storage = _browser_storage()
     if isinstance(storage, IndexedDBStorage):
         await storage.load()
+    paths = (ROOT / "precomputed.json", ROOT / "lite" / "precomputed.json", Path("precomputed.json"))
+    for path in paths:
+        if path.is_file():
+            if load_static_results(path):
+                return
+            break
+
+
+def load_static_results(path: str | Path) -> bool:
+    global _static_results
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        LOGGER.warning("Published evaluation results could not be read: %s", error)
+        return False
+    if data.get("revision") != cache_revision():
+        LOGGER.warning("Published evaluation results use revision %s, not %s.",
+                       data.get("revision"), cache_revision())
+        _static_results = {}
+        return False
+    _static_results = {
+        EvaluationCache._row_key(row["key"], row["model"], row["run"], row["phase"]): row
+        for row in data.get("rows", [])
+    }
+    return True
 
 
 class EvaluationCache:
-    def __init__(self, path: str | Path | None = None, revision: str | None = None):
+    def __init__(self, path: str | Path | None = None, revision: str | None = None,
+                 static_results: dict | None = None):
         self.revision = revision if revision is not None else cache_revision()
         self.path = path
         self.lock = RLock()
@@ -165,6 +193,7 @@ class EvaluationCache:
         self.browser = _browser_storage()
         self.storage_key = BROWSER_KEY
         self.rows = {}
+        self.static_rows = static_results or {}
         self.enabled = True
         self._sqlite_browser = False
         if path == "off" or (path is None and os.environ.get("PSRL_EVALUATION_CACHE") == "off"):
@@ -274,13 +303,15 @@ class EvaluationCache:
                     self.enabled = False
                     return None
                 if row is None:
-                    return None
+                    return self.static_rows.get(self._row_key(key, model, run, phase))
                 return {
                     "reward": row[0], "cpu_time": row[1],
                     "count_summary": json.loads(row[2]) if row[2] else None,
                     "duration_summary": json.loads(row[3]) if row[3] else None,
                 }
-            return self.rows.get(self._row_key(key, model, run, phase))
+            return self.rows.get(self._row_key(key, model, run, phase)) or self.static_rows.get(
+                self._row_key(key, model, run, phase)
+            )
 
     @staticmethod
     def _row_key(key: str, model: str, run: int, phase: int) -> str:
@@ -326,8 +357,12 @@ def get_evaluation_cache() -> EvaluationCache:
     with _default_lock:
         revision = cache_revision()
         if _default_cache is None:
-            _default_cache = EvaluationCache(revision=revision)
+            path = ROOT / "lite" / "precomputed.json"
+            if path.is_file():
+                load_static_results(path)
+            _default_cache = EvaluationCache(revision=revision, static_results=_static_results)
         elif _default_cache.revision != revision:
             _default_cache.revision = revision
             _default_cache.clear()
+        _default_cache.static_rows = _static_results
         return _default_cache

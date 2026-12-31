@@ -751,7 +751,7 @@ def _paper_results_report(evaluation: dict, progress: str = "") -> str:
             "a run is included only when all preceding phases are available. The current in-progress phase is excluded."
         )
     if evaluation.get("cached_results"):
-        note += " Cached default evaluation results were restored from local storage."
+        note += " Cached default evaluation results were restored from published or local storage."
     if show_reference:
         note = (
             f"The paper reports {PAPER_RUN_COUNT} independent Maze runs. {note} "

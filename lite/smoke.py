@@ -45,6 +45,11 @@ def smoke(url: str):
 
         page.goto(base + "index.html", wait_until="domcontentloaded")
         page.get_by_role("heading", name="Explorations in Posterior Sampling for Reinforcement Learning").wait_for(timeout=120_000)
+        page.get_by_role("tab", name="Evaluation", exact=True).click()
+        expect(page.get_by_role("table")).to_be_visible()
+        expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("2")
+        expect(page.get_by_text("Cached default evaluation results were restored from published or local storage.", exact=False)).to_be_visible()
+        page.get_by_role("tab", name="Interactive training", exact=True).click()
         page.get_by_role("listbox", name="Environment").click()
         page.get_by_role("option", name="OceanSwim", exact=True).click()
         expect(page.get_by_role("heading", name="Returns & Reward per 28 Steps")).to_be_visible(timeout=30_000)
@@ -54,6 +59,7 @@ def smoke(url: str):
         page.get_by_role("tab", name="Evaluation", exact=True).click()
         expect(page.get_by_role("listbox", name="Task preset")).to_be_visible()
         expect(page.get_by_role("table")).to_be_visible()
+        expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("2")
         browser.close()
 
 

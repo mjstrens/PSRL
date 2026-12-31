@@ -14,6 +14,7 @@ class LiteProofTests(unittest.TestCase):
         self.assertIn("@gradio/lite@5.45.0/dist/lite.js", page)
         self.assertIn('name="ui/layout.py"', page)
         self.assertIn('name="runtime/backend.py"', page)
+        self.assertIn('name="requirements.txt"', page)
         self.assertIn("navigator.serviceWorker.register", page)
         self.assertIn("gradio-file name=\"app.py\" entrypoint", page)
         self.assertIn("numpy", page)
