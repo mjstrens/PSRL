@@ -578,6 +578,12 @@ INFO_JS = """
         if (!event.target.closest?.(".info-text")) closeHelp();
     }, true);
     window.addEventListener("resize", closeHelp);
+    document.addEventListener("keyup", event => {
+        if (event.target.matches?.('#checkpoint-slider input[type="range"]') &&
+            ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
+            event.target.dispatchEvent(new PointerEvent("pointerup", {bubbles: true}));
+        }
+    });
 }
 """
 
@@ -633,10 +639,11 @@ $K$ samples.""",
                         pause_btn = gr.Button("⏸ Pause", variant="stop", visible=False)
                         rollout_btn = gr.Button("🎲 Hypothesis")
                     with gr.Row():
-                        checkpoint_step = gr.Dropdown(
-                            choices=[(f"{step:,}", step) for step in range(0, DEFAULT_STEPS + 1, INTERVAL)],
-                            value=None, label="Jump ahead to checkpoint",
-                            info="Big OceanSwim: tabular and pooled, default settings, fixed interval, K=1.",
+                        checkpoint_step = ClippedSlider(
+                            minimum=0, maximum=DEFAULT_STEPS, step=INTERVAL, value=0,
+                            label="Jump to checkpoint",
+                            info="Big OceanSwim: tabular and pooled, default settings, fixed interval, K=1. Release to jump.",
+                            elem_id="checkpoint-slider",
                         )
                     if is_lite():
                         status_out = gr.Textbox(
@@ -1245,7 +1252,7 @@ $K$ samples.""",
         inputs=session_inputs,
         outputs=view_outputs,
     )
-    checkpoint_step.select(
+    checkpoint_step.release(
         fn=with_config(fast_forward),
         inputs=session_inputs + [checkpoint_step],
         outputs=view_outputs,

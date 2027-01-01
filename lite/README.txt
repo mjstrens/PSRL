@@ -60,7 +60,7 @@ The default stores tabular and pooled PSRL at step 0 and every 100 steps through
 The generated lite/training_checkpoints.json contains independently restorable
 compressed NumPy snapshots (no pickle); the command reports the file size and
 average/maximum compressed bytes per checkpoint. The site embeds this data; it
-is only decompressed when a checkpoint is selected. Jump ahead to checkpoint restores the
+is only decompressed when a checkpoint is selected. Jump to checkpoint restores the
 learned agent and RNGs so training can continue; Hypothesis starts a fresh rollout
 from the selected state. For pooled PSRL, rollout sampling does not modify the
 restored agent. Completed episode returns, expected returns and durations are

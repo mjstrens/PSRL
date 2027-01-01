@@ -84,8 +84,9 @@ def smoke(url: str):
             "images => images.filter(image => image.src.startsWith('data:image/png')).length"
         ) >= 3
         expect(page.get_by_role("button", name="Fast-forward", exact=True)).to_have_count(0)
-        page.get_by_role("listbox", name="Jump ahead to checkpoint").click()
-        page.get_by_role("option", name="100", exact=True).click()
+        checkpoint = page.get_by_role("slider", name="Jump to checkpoint")
+        checkpoint.focus()
+        checkpoint.press("ArrowRight")
         expect(progress).to_have_value(re.compile(r"Steps: 100 \| Checkpoint: 100 training steps"), timeout=60_000)
         assert progress.evaluate("element => element.clientHeight >= 100 && element.scrollHeight <= element.clientHeight + 2")
         expect(page.get_by_role("heading", name="Returns & Reward per 28 Steps")).to_be_visible()

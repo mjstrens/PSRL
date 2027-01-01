@@ -36,16 +36,19 @@ class LiteProofTests(unittest.TestCase):
 
         self.assertEqual(layout.demo.title, "PSRL")
 
-    def test_checkpoint_dropdown_is_automatic_and_returns_chart_is_first(self):
+    def test_checkpoint_slider_is_automatic_and_returns_chart_is_first(self):
         from ui import layout
 
-        self.assertEqual(layout.checkpoint_step.label, "Jump ahead to checkpoint")
-        self.assertIsNone(layout.checkpoint_step.value)
+        self.assertEqual(layout.checkpoint_step.label, "Jump to checkpoint")
+        self.assertEqual(layout.checkpoint_step.value, 0)
+        self.assertEqual((layout.checkpoint_step.minimum, layout.checkpoint_step.maximum,
+                          layout.checkpoint_step.step), (0, 10000, 100))
         self.assertFalse(hasattr(layout, "checkpoint_btn"))
         self.assertLess(layout.learning_curve_title._id, layout.expected_return_title._id)
         self.assertLess(layout.expected_return_title._id, layout.trajectory_title._id)
         self.assertIn(".training-progress textarea", layout.INFO_CSS)
-        self.assertTrue(any(event["targets"] == [(layout.checkpoint_step._id, "select")]
+        self.assertIn('#checkpoint-slider input[type="range"]', layout.INFO_JS)
+        self.assertTrue(any(event["targets"] == [(layout.checkpoint_step._id, "release")]
                             for event in layout.demo.config["dependencies"]))
 
     def test_lite_warning_is_hidden_in_native_and_styled_in_browser(self):
