@@ -60,6 +60,7 @@ from training.session import (
 from ui.callbacks import (
     ALGORITHM_LABELS,
     environment_default_gamma,
+    fast_forward,
     reset_agent,
     run_rollout,
     run_training,
@@ -79,6 +80,7 @@ from ui.callbacks import (
 from ui.state import FLAG_STATE_CHOICES, ChartSettings, ModelConfig, with_config
 from ui.numeric import ClippedNumber, ClippedSlider, PortableImage
 from ui.evaluation import available_paper_runs, default_lite_runs, lite_message, lite_run_limit
+from ui.training_checkpoints import DEFAULT_STEPS, INTERVAL
 from runtime.backend import is_lite
 from visualization.rendering import MOST_VISITED_FLAG_STATES, REWARD_RATE_STEPS
 
@@ -624,6 +626,13 @@ $K$ samples.""",
                         play_btn = gr.Button("▶ Train", variant="primary")
                         pause_btn = gr.Button("⏸ Pause", variant="stop", visible=False)
                         rollout_btn = gr.Button("🎲 Hypothesis")
+                    with gr.Row():
+                        checkpoint_step = gr.Dropdown(
+                            choices=[(f"{step:,}", step) for step in range(0, DEFAULT_STEPS + 1, INTERVAL)],
+                            value=0, label="PSRL checkpoint (training steps)",
+                            info="Big OceanSwim: tabular and pooled, default settings, fixed interval, K=1.",
+                        )
+                        checkpoint_btn = gr.Button("Fast-forward", min_width=100)
                     if is_lite():
                         status_out = gr.Textbox(
                             label="Training progress", value="Ready. Press Train to start.",
@@ -1231,6 +1240,12 @@ $K$ samples.""",
         inputs=session_inputs,
         outputs=view_outputs,
     )
+    checkpoint_btn.click(
+        fn=with_config(fast_forward),
+        inputs=session_inputs + [checkpoint_step],
+        outputs=view_outputs,
+        cancels=[training_event, rollout_event],
+    ).then(fn=show_train, outputs=[play_btn, pause_btn], queue=False)
     episode_timeout_slider.input(
     fn=lambda timeout: int(timeout),
     inputs=[episode_timeout_slider],

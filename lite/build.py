@@ -69,6 +69,9 @@ def build_page(entrypoint: str) -> str:
     precomputed = ROOT / "lite" / "precomputed.json"
     if precomputed.is_file():
         files.append(("precomputed.json", precomputed.read_text(encoding="utf-8"), False))
+    checkpoints = ROOT / "lite" / "training_checkpoints.json"
+    if checkpoints.is_file():
+        files.append(("training_checkpoints.json", checkpoints.read_text(encoding="utf-8"), False))
     tags = "\n".join(
         f'<gradio-file name="{escape(name, quote=True)}"{" entrypoint" if main else ""}>'
         f"{escape(source, quote=False)}</gradio-file>"
@@ -136,6 +139,9 @@ def build(output: Path = OUTPUT):
     (output / "poc.html").write_text(build_page("poc.py"), encoding="utf-8")
     if precomputed.is_file():
         (output / "precomputed.json").write_bytes(precomputed.read_bytes())
+    checkpoints = ROOT / "lite" / "training_checkpoints.json"
+    if checkpoints.is_file():
+        (output / "training_checkpoints.json").write_bytes(checkpoints.read_bytes())
     return output
 
 

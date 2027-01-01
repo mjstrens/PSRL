@@ -43,7 +43,29 @@ default, all evaluation methods and all named tasks except Big Maze are included
 Big Maze remains available for live evaluation but is excluded from precomputation
 by default and by --tasks all. Use --tasks or --models to restrict coverage, and
 omit --runs to use the normal preset run count (16). The initial published baseline
-starts with two runs per task and method.
+started with two runs per task and method. The expanded baseline uses 16 runs for
+RiverSwim, Big RiverSwim and OceanSwim, 8 for Big OceanSwim, and 4 for Dearden
+Maze and its Strens replication. To reproduce those targets:
+
+  python -m evaluation.precompute --tasks riverswim,riverswim_big,oceanswim --runs 16 --workers 4
+  python -m evaluation.precompute --tasks oceanswim_big --runs 8 --workers 4
+  python -m evaluation.precompute --tasks dearden,dearden_replication --runs 4 --workers 4
+
+Precompute interactive training checkpoints for Big OceanSwim (10x10):
+
+  python -m ui.training_checkpoints
+
+The default stores tabular and pooled PSRL at step 0 and every 100 steps through
+10,000, using the named default settings and fixed-interval resampling with K=1.
+The generated lite/training_checkpoints.json contains independently restorable
+compressed NumPy snapshots (no pickle); the command reports the file size and
+average/maximum compressed bytes per checkpoint. The site embeds this data; it
+is only decompressed when a checkpoint is selected. Fast-forward restores the
+learned agent and RNGs so training can continue; Hypothesis starts a fresh rollout
+from the selected state. For pooled PSRL, rollout sampling does not modify the
+restored agent. Use --steps and --interval to generate a different horizon.
+At 10,000 steps the 202 checkpoints occupy about 9.8 MB as JSON (6.8 MB gzip);
+each checkpoint averages about 36 KB compressed, including recent chart history.
 
 Run the browser smoke test after building:
 

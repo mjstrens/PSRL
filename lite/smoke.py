@@ -51,8 +51,8 @@ def smoke(url: str):
         page.get_by_role("tab", name="Evaluation", exact=True).click()
         expect(page.get_by_role("tabpanel").get_by_text("WARNING! Browser mode computation will be SLOW: consider downloading the repo.", exact=True)).to_be_visible()
         expect(page.get_by_role("table")).to_be_visible()
-        expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("2")
-        expect(page.get_by_role("spinbutton", name="number input for Independent runs")).to_have_value("2")
+        expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("16")
+        expect(page.get_by_role("spinbutton", name="number input for Independent runs")).to_have_value("16")
         page.get_by_role("listbox", name="Task preset").click()
         expect(page.get_by_role("option", name="Big Maze (18×21)", exact=True)).to_have_count(0)
         page.get_by_role("option", name="Custom settings", exact=True).click()
@@ -81,17 +81,23 @@ def smoke(url: str):
         assert page.locator("img").evaluate_all(
             "images => images.filter(image => image.src.startsWith('data:image/png')).length"
         ) >= 3
+        page.get_by_role("listbox", name="PSRL checkpoint (training steps)").click()
+        page.get_by_role("option", name="100", exact=True).click()
+        page.get_by_role("button", name="Fast-forward", exact=True).click()
+        expect(progress).to_have_value(re.compile(r"Steps: 100 \| Checkpoint: 100 training steps"), timeout=60_000)
+        page.get_by_role("button", name="🎲 Hypothesis", exact=True).click()
+        expect(progress).to_have_value(re.compile(r"Hypothesis rollout"), timeout=120_000)
         page.get_by_role("tab", name="Evaluation", exact=True).click()
         expect(page.get_by_role("listbox", name="Task preset")).to_be_visible()
         expect(page.get_by_role("table")).to_be_visible()
-        expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("2")
+        expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("8")
         for name in ("PSRL (Thompson)", "BOSS", "R-Max", "Double Q-learning"):
             page.get_by_role("checkbox", name=name, exact=True).uncheck()
         expect(page.get_by_role("spinbutton", name="number input for Independent runs")).to_have_value("0")
         expect(page.get_by_text("No precomputed evaluation runs are available for these settings in Gradio Lite.", exact=False)).to_be_visible()
         page.get_by_role("checkbox", name="Double Q-learning", exact=True).check()
-        expect(page.get_by_role("spinbutton", name="number input for Independent runs")).to_have_value("2")
-        expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("2")
+        expect(page.get_by_role("spinbutton", name="number input for Independent runs")).to_have_value("8")
+        expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("8")
         browser.close()
 
 

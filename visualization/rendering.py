@@ -1155,7 +1155,10 @@ def _render_current_charts(
         return None, None, learning_curve
 
     agent = session["agent"]
-    if isinstance(agent, ModelFreeAgent):
+    checkpoint_display = session.pop("checkpoint_display", None)
+    if checkpoint_display is not None:
+        value_table, q_table = checkpoint_display
+    elif isinstance(agent, ModelFreeAgent):
         mdp_model = ModelFreeAgent.sample_mdp(agent)
         value_table, q_table = agent.optimistic_values()
     else:
@@ -1163,14 +1166,16 @@ def _render_current_charts(
         value_table, q_table = agent.solve_dp(*mdp_model)
     session["current_value_table"] = value_table
     session["current_q_table"] = q_table
-    if flag_state == MOST_VISITED_FLAG_STATES:
+    if flag_state == MOST_VISITED_FLAG_STATES and env.FLAG_COUNT:
+        if checkpoint_display is not None:
+            mdp_model = agent.posterior_mean_mdp()
         occupancy = agent.stationary_state_occupancy(
             mdp_model[0],
             q_table,
         )
         display_flag_states = env.most_visited_flag_states(occupancy)
     else:
-        display_flag_states = flag_state
+        display_flag_states = 0 if flag_state == MOST_VISITED_FLAG_STATES else flag_state
 
     mean_value_grid = env.state_grid(value_table, display_flag_states)
     combined_img = None

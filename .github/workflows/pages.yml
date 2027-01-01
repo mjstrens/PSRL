@@ -31,8 +31,9 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Run Python tests
         run: python -m unittest discover -s tests
-      - name: Precompute default swim presets
-        run: python -m evaluation.precompute --tasks riverswim,riverswim_big,oceanswim,oceanswim_big --runs 2
+      - name: Verify published evaluation and training checkpoints
+        run: |
+          python -c "import json; from pathlib import Path; from evaluation.cache import cache_revision; from ui.training_checkpoints import available_steps; evaluation=json.loads(Path('lite/precomputed.json').read_text()); checkpoints=json.loads(Path('lite/training_checkpoints.json').read_text()); assert evaluation['revision']==checkpoints['revision']==cache_revision(); assert len(evaluation['rows'])==5120; assert all(available_steps(model, checkpoints)==list(range(0, 10001, 100)) for model in ('tabular', 'pooled')); print('Verified 5120 evaluation results and 202 training checkpoints')"
       - name: Build Gradio Lite
         run: python lite/build.py
       - name: Smoke-test the static site

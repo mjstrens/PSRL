@@ -1,0 +1,121 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from training.loop import _advance_training_step
+from training.session import init_session
+from ui.state import ChartSettings, ModelConfig
+from ui.training_checkpoints import (
+    available_steps, checkpoint_options, generate, options_for_config, restore, restore_checkpoint, snapshot,
+)
+
+
+class TrainingCheckpointTests(unittest.TestCase):
+    def test_checkpoint_restores_exact_training_for_both_psrl_posteriors(self):
+        for model in ("tabular", "pooled"):
+            with self.subTest(model=model):
+                options = checkpoint_options(model)
+                reference = init_session(**options)
+                for _ in range(100):
+                    _advance_training_step(reference)
+                data = snapshot(reference)
+                restored = restore(init_session(**options), data)
+                self.assertEqual(restored["total_steps"], 100)
+                np.testing.assert_array_equal(restored["agent"].effect_counts, reference["agent"].effect_counts)
+                np.testing.assert_array_equal(restored["agent"].r_sums, reference["agent"].r_sums)
+                np.testing.assert_array_equal(restored["agent"].r_sums_sq, reference["agent"].r_sums_sq)
+                np.testing.assert_array_equal(restored["hypothesis_q_table"], reference["hypothesis_q_table"])
+                for key in ("rng", "rollout_rng", "policy_rng"):
+                    self.assertEqual(restored[key].bit_generator.state, reference[key].bit_generator.state)
+                self.assertEqual(restored["env"].rng.bit_generator.state, reference["env"].rng.bit_generator.state)
+                if model == "pooled":
+                    np.testing.assert_array_equal(restored["agent"].exception_assignments,
+                                                  reference["agent"].exception_assignments)
+                for _ in range(35):
+                    expected = _advance_training_step(reference)
+                    actual = _advance_training_step(restored)
+                    self.assertEqual(actual, expected)
+                    np.testing.assert_array_equal(restored["agent"].effect_counts, reference["agent"].effect_counts)
+                    np.testing.assert_array_equal(restored["agent"].r_sums, reference["agent"].r_sums)
+                    np.testing.assert_array_equal(restored["hypothesis_q_table"], reference["hypothesis_q_table"])
+                self.assertEqual(restored["episode_returns"], reference["episode_returns"])
+
+    def test_catalog_is_portable_and_restores_independent_copies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "training_checkpoints.json"
+            catalog = generate(("tabular", "pooled"), 200, 100, output)
+            catalog = json.loads(output.read_text())
+            self.assertEqual(available_steps("tabular", catalog), [0, 100, 200])
+            self.assertEqual(available_steps("pooled", catalog), [0, 100, 200])
+            first = restore_checkpoint("tabular", 100, catalog)
+            second = restore_checkpoint("tabular", 100, catalog)
+            self.assertIsNot(first["agent"], second["agent"])
+            first["agent"].r_counts[0, 0] = -1
+            self.assertNotEqual(second["agent"].r_counts[0, 0], -1)
+            self.assertEqual(first["checkpoint_step"], 100)
+            self.assertIn("checkpoint_display", first)
+            self.assertTrue(all(entry["bytes"] > 0 for series in catalog["series"].values()
+                                for entry in series["checkpoints"].values()))
+            with self.assertRaisesRegex(ValueError, "No published checkpoint"):
+                restore_checkpoint("tabular", 50, catalog)
+
+    def test_checkpoint_available_only_for_matching_big_ocean_psrl_defaults(self):
+        settings = ChartSettings(environment="oceanswim", ocean_swim={"size": 10, "mdp_seed": 42,
+                                                                       "reward_prior_mean": 0.0})
+        config = ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0,
+                             proper_reward_prior=True)
+        self.assertEqual(options_for_config(config, settings)["posterior_model"], "tabular")
+        self.assertIsNone(options_for_config(config, ChartSettings()))
+        self.assertIsNone(options_for_config(config, ChartSettings(environment="oceanswim",
+                                                                   ocean_swim={"size": 5})))
+        self.assertIsNone(options_for_config(ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0,
+                                                         proper_reward_prior=True, posterior_samples=2), settings))
+
+    def test_fast_forward_renders_cached_posterior_mean_and_rejects_custom_settings(self):
+        import gradio as gr
+        from ui.callbacks import fast_forward
+
+        settings = ChartSettings(environment="oceanswim", ocean_swim={"size": 10, "mdp_seed": 42,
+                                                                       "reward_prior_mean": 0.0},
+                                 reward=False, movement=False)
+        config = ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0, proper_reward_prior=True)
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = generate(("tabular",), 100, 100, Path(directory) / "checkpoints.json")
+            with patch("ui.callbacks.restore_checkpoint", side_effect=lambda model, step:
+                       restore_checkpoint(model, step, catalog)):
+                with patch("ui.callbacks._visible_charts", return_value=("expected", "trajectory", "curve")):
+                    output = fast_forward(config, None, settings, 100)
+            self.assertEqual(output[0]["total_steps"], 100)
+            self.assertEqual(output[1:4], ("expected", "trajectory", "Checkpoint: 100 training steps | Big OceanSwim, tabular PSRL"))
+            with self.assertRaisesRegex(gr.Error, "default settings"):
+                fast_forward(config, None, ChartSettings(), 100)
+
+    def test_checkpoint_pooled_rollout_does_not_mutate_restored_agent(self):
+        from ui.callbacks import run_rollout
+
+        options = checkpoint_options("pooled")
+        session = init_session(**options)
+        session["checkpoint_step"] = 0
+        original = session["agent"].exception_assignments.copy()
+        config = ModelConfig(0.99, "pooled", 0, True, False, 0.1, 0.0, 0, proper_reward_prior=True)
+        settings = ChartSettings(environment="oceanswim", ocean_swim=options["ocean_swim"],
+                                 reward=False, movement=False, expected=False, trajectory=False)
+
+        def rollout(current, *args, **kwargs):
+            self.assertIsNot(current["agent"], session["agent"])
+            current["agent"].exception_assignments[:] = ~current["agent"].exception_assignments
+            yield np.zeros_like(current["agent"].r_counts)
+            return {"trajectory": [(0, 0)], "value_table": np.zeros(current["agent"].env.n_states),
+                    "total_reward": 0.0, "rollout_steps": 1, "episode_moves": 1, "completion_reason": "test"}
+
+        with patch("ui.callbacks.hypothesis_rollout", side_effect=rollout):
+            list(run_rollout(config, session, settings))
+        np.testing.assert_array_equal(session["agent"].exception_assignments, original)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from dataclasses import replace
 import math
 
@@ -47,6 +48,7 @@ from ui.state import (
     _chart_lock,
     with_config,
 )
+from ui.training_checkpoints import options_for_config, restore_checkpoint
 from visualization.rendering import (
     DEFAULT_COLORMAP,
     MOST_VISITED_FLAG_STATES,
@@ -455,6 +457,29 @@ def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None
         new_session["reward_hypothesis_histogram"],
     )
 
+
+def fast_forward(config: ModelConfig, session: dict | None,
+                 chart_settings: ChartSettings | None, step: int):
+    options = options_for_config(config, chart_settings)
+    if options is None:
+        raise gr.Error("Checkpoints are available for Big OceanSwim (10×10), tabular or pooled PSRL "
+                       "with default settings and fixed-interval resampling (K=1).")
+    try:
+        restored = restore_checkpoint(options["posterior_model"], int(step))
+    except ValueError as error:
+        raise gr.Error(str(error)) from error
+    with _chart_lock(chart_settings):
+        combined_img, trajectory_img, learning_curve = _visible_charts(
+            restored, config.flag_state, chart_settings,
+        )
+        movement = _movement_chart(restored["agent"], chart_settings)
+        histogram = _reward_chart(restored, chart_settings)
+    status = f"Checkpoint: {step:,} training steps | Big OceanSwim, {options['posterior_model']} PSRL"
+    if is_lite():
+        status = f"Steps: {step:,} | {status}"
+    return restored, combined_img, trajectory_img, status, learning_curve, movement, histogram
+
+
 def run_training(
     config: ModelConfig,
     session: dict | None,
@@ -598,8 +623,11 @@ def run_rollout(
     if _session_needs_reset(session, config, chart_settings):
         session = _new_session(config, chart_settings)
 
+    rollout_session = session
+    if session.get("checkpoint_step") is not None and session["posterior_model"] == "pooled":
+        rollout_session = {**session, "agent": deepcopy(session["agent"])}
     rollout = hypothesis_rollout(
-        session,
+        rollout_session,
         config.neighbors_only,
         config.include_wall_states,
         config.big_maze,
