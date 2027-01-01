@@ -59,8 +59,10 @@ from training.session import (
 )
 from ui.callbacks import (
     ALGORITHM_LABELS,
+    checkpoint_slider_label,
+    checkpoint_slider_visibility,
     environment_default_gamma,
-    fast_forward,
+    jump_to_checkpoint,
     reset_agent,
     run_rollout,
     run_training,
@@ -80,7 +82,7 @@ from ui.callbacks import (
 from ui.state import FLAG_STATE_CHOICES, ChartSettings, ModelConfig, with_config
 from ui.numeric import ClippedNumber, ClippedSlider, PortableImage
 from ui.evaluation import available_paper_runs, default_lite_runs, lite_message, lite_run_limit
-from ui.training_checkpoints import DEFAULT_STEPS, INTERVAL
+from ui.training_checkpoints import checkpoint_steps
 from runtime.backend import is_lite
 from visualization.rendering import MOST_VISITED_FLAG_STATES, REWARD_RATE_STEPS
 
@@ -162,6 +164,10 @@ def _paper_evaluation_callbacks(names):
 
 DEFAULT_ENVIRONMENT = ENVIRONMENT_RIVERSWIM
 DEFAULT_RIVERSWIM = DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM
+TRAINING_ENVIRONMENT_CHOICES = [
+    (preset["label"], name) for name, preset in TASK_PRESETS.items()
+    if not (is_lite() and preset.get("big_maze"))
+] + [("Custom settings", "custom")]
 LITE_DEFAULT_RUNS = default_lite_runs() if is_lite() else PAPER_RUN_COUNT
 LITE_WARNING = "WARNING! Browser mode computation will be SLOW: consider downloading the repo."
 CUSTOM_PRESET_NOTE = "Custom settings selected. Adjust the controls in Interactive training; current values are unchanged."
@@ -447,6 +453,12 @@ INFO_CSS = """
     overflow-wrap: anywhere;
     overflow-y: auto;
 }
+#checkpoint-slider .tab-like-container,
+#checkpoint-slider [data-testid="number-input"],
+#checkpoint-slider [data-testid="min-value"],
+#checkpoint-slider [data-testid="max-value"] {
+    display: none !important;
+}
 .evaluation-suboptions {
     padding-left: 1rem;
 }
@@ -501,14 +513,26 @@ INFO_CSS = """
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
 }
-[data-testid="block-info"]:has(+ .info-toggle) {
-    display: inline;
+[data-testid="block-info"]:has(> .info-toggle) {
+    display: flex !important;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
 }
-.checkbox-container:has(~ .info-toggle) {
-    display: inline-flex !important;
-    width: auto;
-    max-width: calc(100% - 2rem);
-    vertical-align: middle;
+.checkbox-container:has(> .info-toggle) {
+    display: flex !important;
+    width: 100%;
+    align-items: center;
+}
+.checkbox-container:has(> .info-toggle) .label-text {
+    flex: 1;
+}
+.info-toggle {
+    margin-left: auto;
+    flex: 0 0 1.4rem;
+}
+.info-placeholder {
+    display: none !important;
 }
 """
 
@@ -519,9 +543,10 @@ INFO_JS = """
         document.querySelectorAll(".info-text:not([popover]), .block .container .md p:not([popover])").forEach(info => {
             info.classList.add("info-text");
             const block = info.closest(".block");
-            const label = block?.querySelector(
+            const labelElement = block?.querySelector(
                 '[data-testid="block-info"], .label-text, .container > span.has-info'
-            )?.textContent.trim() || "this setting";
+            );
+            const label = labelElement?.textContent.trim() || "this setting";
             info.id = `setting-info-${nextId++}`;
             info.setAttribute("popover", "auto");
             const button = document.createElement("button");
@@ -553,7 +578,17 @@ INFO_JS = """
                     info.matches(":popover-open")
                 ));
             });
-            info.before(button);
+            const header = labelElement?.matches('[data-testid="block-info"], .container > span.has-info')
+                ? labelElement : block?.querySelector(".checkbox-container");
+            if (header) {
+                header.append(button);
+            } else {
+                info.before(button);
+            }
+            if (info.parentElement?.matches(".md") && block) {
+                info.parentElement.classList.add("info-placeholder");
+                block.append(info);
+            }
         });
     };
     installHelp();
@@ -640,11 +675,12 @@ $K$ samples.""",
                         rollout_btn = gr.Button("🎲 Hypothesis")
                     with gr.Row():
                         checkpoint_step = ClippedSlider(
-                            minimum=0, maximum=DEFAULT_STEPS, step=INTERVAL, value=0,
+                            minimum=0, maximum=len(checkpoint_steps()) - 1, step=1, value=0,
                             label="Jump to checkpoint",
                             info="Big OceanSwim: tabular and pooled, default settings, fixed interval, K=1. Release to jump.",
-                            elem_id="checkpoint-slider",
+                            elem_id="checkpoint-slider", visible=False,
                         )
+                    checkpoint_step_label = gr.Markdown("Checkpoint: **0 steps**", visible=False)
                     if is_lite():
                         status_out = gr.Textbox(
                             label="Training progress", value="Ready. Press Train to start.",
@@ -657,8 +693,14 @@ $K$ samples.""",
                             ("OceanSwim", ENVIRONMENT_OCEANSWIM),
                         ],
                         value=DEFAULT_ENVIRONMENT,
+                        label="Environment family",
+                        visible=False,
+                    )
+                    training_environment_dropdown = gr.Dropdown(
+                        choices=TRAINING_ENVIRONMENT_CHOICES,
+                        value=DEFAULT_TASK_PRESET,
                         label="Environment",
-                        info="Changing it starts a fresh session.",
+                        info="Choose a named variant, or adjust its individual parameters below.",
                     )
                     algorithm_family_dropdown = gr.Dropdown(
                         choices=[
@@ -980,17 +1022,17 @@ $K$ samples.""",
                             value=False,
                             label="Show action transition heatmaps",
                             info=(
-                                "Off by default; switched on automatically for the pooled model. "
+                                "Off by default, including for the pooled model. "
                                 "Pooled mode also shows mean local transitions and counts for "
                                 "sampled exception state-actions in the latest hypothesis, plus "
                                 "maps of observed sampled exceptions by location and action."
                             ),
                         )
                         show_expected_return_checkbox = gr.Checkbox(
-                            value=True, label="Show expected return heatmap",
+                            value=False, label="Show expected return heatmap",
                         )
                         show_trajectory_checkbox = gr.Checkbox(
-                            value=True, label="Show recent trajectories heatmap",
+                            value=False, label="Show recent trajectories heatmap",
                         )
                         chart_interval_input = ClippedNumber(
                             value=10,
@@ -1013,14 +1055,14 @@ $K$ samples.""",
                         show_label=False,
                         type="numpy",
                     )
-                    with gr.Column() as expected_return_column:
+                    with gr.Column(visible=False) as expected_return_column:
                         expected_return_title = gr.Markdown("### Expected Return Heatmap & Greedy Policy")
                         combined_out = PortableImage(
                             label="Expected Return Heatmap & Greedy Policy",
                             show_label=False,
                             type="numpy",
                         )
-                    with gr.Column() as trajectory_column:
+                    with gr.Column(visible=False) as trajectory_column:
                         trajectory_title = gr.Markdown("### Recent Trajectories and Sampled Expected Returns")
                         trajectory_out = PortableImage(
                             label="Recent Trajectories and Sampled Expected Returns",
@@ -1223,10 +1265,17 @@ $K$ samples.""",
         inputs=model_inputs + [chart_settings_state],
         outputs=view_outputs,
     )
+    checkpoint_visibility = with_config(checkpoint_slider_visibility)
+    checkpoint_visibility_inputs = model_inputs + [chart_settings_state]
+    demo.load(
+        fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
+    )
     rewind_btn.click(
         fn=with_config(reset_agent),
         inputs=model_inputs + [chart_settings_state],
         outputs=view_outputs,
+    ).then(
+        fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
     )
     show_pause = lambda: (gr.Button(visible=False), gr.Button(visible=True))
     show_train = lambda: (gr.Button(visible=True), gr.Button(visible=False))
@@ -1253,11 +1302,26 @@ $K$ samples.""",
         outputs=view_outputs,
     )
     checkpoint_step.release(
-        fn=with_config(fast_forward),
+        fn=with_config(jump_to_checkpoint),
         inputs=session_inputs + [checkpoint_step],
         outputs=view_outputs,
         cancels=[training_event, rollout_event],
     ).then(fn=show_train, outputs=[play_btn, pause_btn], queue=False)
+    checkpoint_step.input(
+        fn=checkpoint_slider_label, inputs=[checkpoint_step], outputs=[checkpoint_step_label],
+    )
+    for control in model_inputs:
+        if control is flag_state_dropdown:
+            continue
+        if isinstance(control, gr.Number):
+            for event_name in ("blur", "submit"):
+                getattr(control, event_name)(
+                    fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
+                )
+        else:
+            control.change(
+                fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
+            )
     episode_timeout_slider.input(
     fn=lambda timeout: int(timeout),
     inputs=[episode_timeout_slider],
@@ -1322,7 +1386,7 @@ $K$ samples.""",
             gr.update(visible=algorithm == ALGORITHM_PSRL and model == "pooled"),
             gr.update(visible=algorithm == ALGORITHM_PSRL and model == "pooled"),
             gr.update(visible=algorithm == ALGORITHM_PSRL and bool(proper)),
-            algorithm == ALGORITHM_PSRL and model == "pooled",
+            gr.skip(),
         ),
         inputs=[algorithm_dropdown, posterior_model_dropdown, proper_reward_prior_input],
         outputs=[
@@ -1349,6 +1413,8 @@ $K$ samples.""",
         fn=update_view,
         inputs=session_inputs,
         outputs=view_outputs,
+    ).then(
+        fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
     )
     for control in (algorithm_dropdown, resampling_strategy_dropdown):
         control.change(
@@ -1382,7 +1448,7 @@ $K$ samples.""",
         fn=lambda model: (
             gr.update(visible=model == "pooled"),
             gr.update(visible=model == "pooled"),
-            model == "pooled",
+            gr.skip(),
         ),
         inputs=[posterior_model_dropdown],
         outputs=[
@@ -1402,6 +1468,22 @@ $K$ samples.""",
         neighbors_only_checkbox, include_wall_states_checkbox, flag_state_dropdown,
         episode_timeout_slider,
     ]
+    training_environment_event = training_environment_dropdown.select(
+        fn=_select_task_preset,
+        inputs=[training_environment_dropdown, *environment_inputs, big_maze_checkbox],
+        outputs=list(dict.fromkeys([
+            environment_dropdown, big_maze_checkbox, river_n_states_slider, ocean_size_slider,
+            gamma_slider, reward_prior_std_input, stochastic_reward_checkbox,
+            proper_reward_prior_input, paper_cumulative_checkbox, *environment_outputs,
+        ])),
+    ).then(
+        fn=update_view, inputs=session_inputs, outputs=view_outputs,
+    ).then(
+        fn=_update_learning_curve_title, inputs=[big_maze_checkbox, chart_settings_state],
+        outputs=[learning_curve_title, learning_curve_out],
+    ).then(
+        fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
+    )
     environment_select_event = environment_dropdown.input(
         fn=environment_default_gamma,
         inputs=[environment_dropdown, big_maze_checkbox],
@@ -1449,9 +1531,32 @@ $K$ samples.""",
             fn=update_view,
             inputs=session_inputs,
             outputs=view_outputs,
+        ).then(
+            fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
         )
         if environment_control is environment_dropdown:
             environment_select_event = environment_update_event
+    for control, events in (
+        (environment_dropdown, ("change",)), (big_maze_checkbox, ("change",)),
+        (river_n_states_slider, ("release",)), (ocean_size_slider, ("release",)),
+        (river_p_right_input, ("blur", "submit")), (river_reward_left_input, ("blur", "submit")),
+        (river_reward_right_input, ("blur", "submit")), (river_mode_radio, ("change",)),
+        (river_any_successor_checkbox, ("change",)), (ocean_seed_input, ("blur", "submit")),
+        (ocean_reward_mean_input, ("blur", "submit")), (neighbors_only_checkbox, ("change",)),
+        (stochastic_reward_checkbox, ("change",)), (proper_reward_prior_input, ("change",)),
+    ):
+        for event in events:
+            getattr(control, event)(
+                fn=_sync_task_preset,
+                inputs=[
+                    environment_dropdown, big_maze_checkbox, river_n_states_slider, river_p_right_input,
+                    river_reward_left_input, river_reward_right_input, river_mode_radio,
+                    river_any_successor_checkbox, ocean_size_slider, ocean_seed_input,
+                    ocean_reward_mean_input, neighbors_only_checkbox, stochastic_reward_checkbox,
+                    proper_reward_prior_input,
+                ],
+                outputs=[training_environment_dropdown],
+            )
     neighbors_only_checkbox.input(
         fn=update_view,
         inputs=session_inputs,
@@ -1482,6 +1587,8 @@ $K$ samples.""",
         fn=with_config(select_reward_prior),
         inputs=session_inputs,
         outputs=view_outputs + [reward_prior_std_input, reward_prior_kappa_input],
+    ).then(
+        fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
     )
     proper_reward_prior_input.change(
         fn=lambda proper: gr.update(visible=bool(proper)),
@@ -1661,6 +1768,17 @@ $K$ samples.""",
         concurrency_limit=1,
     )
     paper_evaluation_event.then(fn=show_eval_go, outputs=eval_btns, queue=False)
+    training_environment_dropdown.select(
+        fn=lambda preset: preset,
+        inputs=[training_environment_dropdown],
+        outputs=[paper_task_preset_dropdown],
+    )
+    training_environment_event.then(
+        fn=_reset_paper_evaluation,
+        inputs=paper_inputs,
+        outputs=paper_reset_outputs,
+        cancels=[paper_evaluation_event],
+    )
     paper_task_preset_dropdown.change(
         fn=_select_task_preset,
         inputs=[paper_task_preset_dropdown, *environment_inputs, big_maze_checkbox],
@@ -1729,6 +1847,8 @@ $K$ samples.""",
         inputs=model_inputs + [chart_settings_state],
         outputs=view_outputs,
     ).then(
+        fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
+    ).then(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,
         outputs=paper_reset_outputs,
@@ -1771,6 +1891,8 @@ $K$ samples.""",
         fn=with_config(reset_agent),
         inputs=model_inputs + [chart_settings_state],
         outputs=view_outputs,
+    ).then(
+        fn=checkpoint_visibility, inputs=checkpoint_visibility_inputs, outputs=[checkpoint_step, checkpoint_step_label],
     ).then(
         fn=_reset_paper_evaluation,
         inputs=paper_inputs,

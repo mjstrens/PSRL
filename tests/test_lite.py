@@ -36,20 +36,42 @@ class LiteProofTests(unittest.TestCase):
 
         self.assertEqual(layout.demo.title, "PSRL")
 
+    def test_training_environment_offers_named_variants(self):
+        from ui import layout
+
+        self.assertEqual(layout.training_environment_dropdown.label, "Environment")
+        self.assertEqual(layout.training_environment_dropdown.value, "riverswim_big")
+        self.assertFalse(layout.environment_dropdown.visible)
+        choices = dict(layout.training_environment_dropdown.choices)
+        self.assertEqual(choices["RiverSwim (6 states)"], "riverswim")
+        self.assertEqual(choices["Big RiverSwim (20 states)"], "riverswim_big")
+        self.assertEqual(choices["OceanSwim (5×5)"], "oceanswim")
+        self.assertEqual(choices["Big OceanSwim (10×10)"], "oceanswim_big")
+        self.assertEqual(choices["Custom settings"], "custom")
+
     def test_checkpoint_slider_is_automatic_and_returns_chart_is_first(self):
         from ui import layout
 
         self.assertEqual(layout.checkpoint_step.label, "Jump to checkpoint")
         self.assertEqual(layout.checkpoint_step.value, 0)
         self.assertEqual((layout.checkpoint_step.minimum, layout.checkpoint_step.maximum,
-                          layout.checkpoint_step.step), (0, 10000, 100))
+                          layout.checkpoint_step.step), (0, 19, 1))
+        self.assertFalse(layout.checkpoint_step.visible)
+        self.assertFalse(layout.checkpoint_step_label.visible)
         self.assertFalse(hasattr(layout, "checkpoint_btn"))
         self.assertLess(layout.learning_curve_title._id, layout.expected_return_title._id)
         self.assertLess(layout.expected_return_title._id, layout.trajectory_title._id)
         self.assertIn(".training-progress textarea", layout.INFO_CSS)
+        self.assertIn('#checkpoint-slider [data-testid="number-input"]', layout.INFO_CSS)
         self.assertIn('#checkpoint-slider input[type="range"]', layout.INFO_JS)
+        self.assertIn('header.append(button)', layout.INFO_JS)
+        self.assertIn('.checkbox-container:has(> .info-toggle)', layout.INFO_CSS)
         self.assertTrue(any(event["targets"] == [(layout.checkpoint_step._id, "release")]
                             for event in layout.demo.config["dependencies"]))
+        self.assertFalse(layout.show_expected_return_checkbox.value)
+        self.assertFalse(layout.show_trajectory_checkbox.value)
+        self.assertFalse(layout.expected_return_column.visible)
+        self.assertFalse(layout.trajectory_column.visible)
 
     def test_lite_warning_is_hidden_in_native_and_styled_in_browser(self):
         from ui import layout

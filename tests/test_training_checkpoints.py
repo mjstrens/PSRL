@@ -10,11 +10,21 @@ from training.loop import _advance_training_step
 from training.session import init_session
 from ui.state import ChartSettings, ModelConfig
 from ui.training_checkpoints import (
-    available_steps, checkpoint_options, generate, options_for_config, restore, restore_checkpoint, snapshot,
+    available_steps, checkpoint_options, checkpoint_steps, generate, options_for_config,
+    restore, restore_checkpoint, snapshot,
 )
 
 
 class TrainingCheckpointTests(unittest.TestCase):
+    def test_checkpoint_schedule_increases_at_each_threshold(self):
+        self.assertEqual(checkpoint_steps(2_000), [*range(0, 1_001, 100), 2_000])
+        self.assertEqual(checkpoint_steps(25_000), [*range(0, 1_001, 100),
+                         *range(2_000, 10_001, 1_000), 20_000, 25_000])
+        self.assertEqual(checkpoint_steps(), [*range(0, 1_001, 100), *range(2_000, 10_001, 1_000)])
+        self.assertEqual(checkpoint_steps().index(1_000), 10)
+        self.assertEqual(checkpoint_steps().index(2_000), 11)
+        self.assertEqual(checkpoint_steps().index(10_000), 19)
+
     def test_checkpoint_restores_exact_training_for_both_psrl_posteriors(self):
         for model in ("tabular", "pooled"):
             with self.subTest(model=model):
@@ -76,6 +86,8 @@ class TrainingCheckpointTests(unittest.TestCase):
                 restore_checkpoint("tabular", 50, catalog)
 
     def test_checkpoint_available_only_for_matching_big_ocean_psrl_defaults(self):
+        from ui.callbacks import checkpoint_slider_visibility
+
         settings = ChartSettings(environment="oceanswim", ocean_swim={"size": 10, "mdp_seed": 42,
                                                                        "reward_prior_mean": 0.0})
         config = ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0,
@@ -86,6 +98,23 @@ class TrainingCheckpointTests(unittest.TestCase):
                                                                    ocean_swim={"size": 5})))
         self.assertIsNone(options_for_config(ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0,
                                                          proper_reward_prior=True, posterior_samples=2), settings))
+        with patch("ui.callbacks.available_steps", return_value=[0, 100]):
+            self.assertTrue(all(update["visible"] for update in checkpoint_slider_visibility(config, settings)))
+            self.assertFalse(any(update["visible"] for update in checkpoint_slider_visibility(config, ChartSettings())))
+            self.assertFalse(checkpoint_slider_visibility(config, ChartSettings(
+                environment="oceanswim", ocean_swim={"size": 5}))[0]["visible"])
+        with patch("ui.callbacks.available_steps", return_value=[]):
+            self.assertFalse(checkpoint_slider_visibility(config, settings)[0]["visible"])
+
+    def test_slider_index_maps_to_checkpoint_and_updates_readout(self):
+        from ui.callbacks import checkpoint_slider_label, jump_to_checkpoint
+
+        self.assertEqual(checkpoint_slider_label(10), "Checkpoint: **1,000 steps**")
+        self.assertEqual(checkpoint_slider_label(11), "Checkpoint: **2,000 steps**")
+        self.assertEqual(checkpoint_slider_label(19), "Checkpoint: **10,000 steps**")
+        with patch("ui.callbacks.fast_forward", return_value="restored") as forward:
+            self.assertEqual(jump_to_checkpoint(None, None, None, 11), "restored")
+            forward.assert_called_once_with(None, None, None, 2_000)
 
     def test_fast_forward_renders_cached_posterior_mean_and_rejects_custom_settings(self):
         import gradio as gr

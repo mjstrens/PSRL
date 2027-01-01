@@ -48,7 +48,7 @@ from ui.state import (
     _chart_lock,
     with_config,
 )
-from ui.training_checkpoints import options_for_config, restore_checkpoint
+from ui.training_checkpoints import available_steps, checkpoint_steps, options_for_config, restore_checkpoint
 from visualization.rendering import (
     DEFAULT_COLORMAP,
     MOST_VISITED_FLAG_STATES,
@@ -480,6 +480,22 @@ def fast_forward(config: ModelConfig, session: dict | None,
     if is_lite():
         status = f"Steps: {step:,} | {status}"
     return restored, combined_img, trajectory_img, status, learning_curve, movement, histogram
+
+
+def checkpoint_slider_visibility(config: ModelConfig, chart_settings: ChartSettings | None):
+    options = options_for_config(config, chart_settings)
+    update = gr.update(visible=options is not None and bool(available_steps(options["posterior_model"])))
+    return update, update
+
+
+def checkpoint_slider_label(index: int):
+    step = checkpoint_steps()[int(index)]
+    return f"Checkpoint: **{step:,} steps**"
+
+
+def jump_to_checkpoint(config: ModelConfig, session: dict | None,
+                       chart_settings: ChartSettings | None, index: int):
+    return fast_forward(config, session, chart_settings, checkpoint_steps()[int(index)])
 
 
 def run_training(

@@ -553,7 +553,7 @@ class ParameterVisibilityTests(unittest.TestCase):
         for model, visible in (("tabular", False), ("pooled", True)):
             *updates, heatmaps = pooled_update(model)
             self.assertEqual([update["visible"] for update in updates], [visible, visible])
-            self.assertEqual(heatmaps, visible)
+            self.assertEqual(heatmaps, gr.skip())
 
         kappa_update = next(
             event.fn for event in app.demo.fns.values()
@@ -743,7 +743,7 @@ class ChartUpdateTests(unittest.TestCase):
         self.assertEqual(settings.interval, 10)
         self.assertTrue(settings.reward)
         self.assertFalse(settings.movement)
-        self.assertTrue(settings.expected and settings.trajectory)
+        self.assertFalse(settings.expected or settings.trajectory)
         for callback, inputs in (
             (set_chart_interval, [app.chart_interval_input, app.chart_settings_state]),
             (set_expected_chart_visibility, [

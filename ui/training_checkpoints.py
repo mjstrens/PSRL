@@ -14,6 +14,7 @@ import zipfile
 import numpy as np
 
 from evaluation.cache import cache_revision
+from evaluation.paper_evaluation import CACHE_PHASE_STEPS, PAPER_PHASES
 from training.loop import _advance_training_step
 from training.session import (
     ALGORITHM_PSRL, DEFAULT_OCEAN_SWIM_OPTIONS, DEFAULT_POSTERIOR_SAMPLES, DEFAULT_RESAMPLING_THRESHOLD,
@@ -27,8 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / "lite" / "training_checkpoints.json"
 MODELS = ("tabular", "pooled")
 INTERVAL = 100
-DEFAULT_STEPS = 10_000
-FORMAT = 1
+DEFAULT_STEPS = CACHE_PHASE_STEPS[ENVIRONMENT_OCEANSWIM] * len(PAPER_PHASES)
+FORMAT = 2
 AGENT_ARRAYS = ("effect_counts", "r_counts", "r_sums", "r_sums_sq", "_last_value_estimate")
 SESSION_ARRAYS = ("hypothesis_q_table", "hypothesis_value_table", "training_sampled_rewards",
                   "reward_hypothesis_rewards", "resampling_count_baseline")
@@ -38,6 +39,20 @@ SESSION_SCALARS = (
     "total_steps", "training_reward", "completed_episode_steps_total", "goals_reached", "episode_steps", "episode_reward_sum",
     "episode_expected_sum", "steps_since_hypothesis", "active_trajectory",
 )
+
+
+def checkpoint_steps(steps: int = DEFAULT_STEPS, interval: int = INTERVAL) -> list[int]:
+    if steps < 0 or interval < 1:
+        raise ValueError("steps must be nonnegative and interval must be positive.")
+    first = 1_000
+    second = 10_000
+    values = {0, steps}
+    for step in range(interval, steps + 1, interval):
+        if step <= first or step <= second and step % (interval * 10) == 0:
+            values.add(step)
+        elif step > second and step % (interval * 100) == 0:
+            values.add(step)
+    return sorted(values)
 
 
 def checkpoint_options(model: str) -> dict:
@@ -209,9 +224,9 @@ def restore(session: dict, data: bytes) -> dict:
 
 def generate(models: tuple[str, ...] = MODELS, steps: int = DEFAULT_STEPS,
              interval: int = INTERVAL, output: Path = DEFAULT_OUTPUT) -> dict:
-    if steps < 0 or interval < 1 or steps % interval:
-        raise ValueError("steps must be a nonnegative multiple of a positive interval.")
-    catalog = {"format": FORMAT, "revision": cache_revision(), "interval": interval, "steps": steps, "series": {}}
+    checkpoints = set(checkpoint_steps(steps, interval))
+    catalog = {"format": FORMAT, "revision": cache_revision(), "interval": interval, "steps": steps,
+               "schedule": sorted(checkpoints), "series": {}}
     for model in models:
         options = checkpoint_options(model)
         session = init_session(**options)
@@ -219,7 +234,7 @@ def generate(models: tuple[str, ...] = MODELS, steps: int = DEFAULT_STEPS,
         for step in range(steps + 1):
             if step:
                 _advance_training_step(session)
-            if step % interval == 0:
+            if step in checkpoints:
                 session["reward_hypothesis_rewards"] = session["training_sampled_rewards"]
                 display_agent = deepcopy(session["agent"])
                 session["checkpoint_display"] = display_agent.solve_dp(*display_agent.posterior_mean_mdp())
@@ -282,7 +297,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--models", default=",".join(MODELS))
     parser.add_argument("--steps", type=int, default=DEFAULT_STEPS)
-    parser.add_argument("--interval", type=int, default=INTERVAL)
+    parser.add_argument("--interval", type=int, default=INTERVAL, help="Base interval; increases 10x after 1,000 and 100x after 10,000 steps.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
     catalog = generate(tuple(args.models.split(",")), args.steps, args.interval, args.output)

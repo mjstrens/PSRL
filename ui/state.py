@@ -39,7 +39,7 @@ class ChartSettings:
 
     def __init__(
         self, reward: bool = True, movement: bool = False, interval: int = 10,
-        expected: bool = True, trajectory: bool = True,
+        expected: bool = False, trajectory: bool = False,
         environment: str = ENVIRONMENT_DEARDEN, river_swim: dict | None = None,
         ocean_swim: dict | None = None,
     ):

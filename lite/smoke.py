@@ -66,9 +66,25 @@ def smoke(url: str):
         page.get_by_role("tab", name="Interactive training", exact=True).click()
         expect(page.get_by_role("tabpanel").get_by_text("WARNING! Browser mode computation will be SLOW: consider downloading the repo.", exact=True)).to_be_visible()
         expect(page.get_by_role("checkbox", name="Big Maze (18×21)", include_hidden=True)).to_be_hidden()
+        info = page.get_by_role("button", name="Information: Environment")
+        expect(info).to_be_visible()
+        assert info.evaluate("""button => {
+            const header = button.parentElement.getBoundingClientRect();
+            const icon = button.getBoundingClientRect();
+            return header.right - icon.right < 5 && Math.abs((header.top + header.bottom) / 2 - (icon.top + icon.bottom) / 2) < 5;
+        }""")
+        info.click()
+        expect(page.get_by_text("Choose a named variant, or adjust its individual parameters below.", exact=True)).to_be_visible()
+        info.click()
         progress = page.get_by_role("textbox", name="Training progress")
         expect(progress).to_be_visible()
         assert progress.evaluate("element => element.clientHeight >= 100 && element.scrollHeight <= element.clientHeight + 2")
+        expect(page.get_by_role("heading", name="Expected Return Heatmap & Greedy Policy", include_hidden=True)).to_be_hidden()
+        expect(page.get_by_role("heading", name="Recent Trajectories and Sampled Expected Returns", include_hidden=True)).to_be_hidden()
+        checkpoint = page.get_by_role("slider", name="Jump to checkpoint", include_hidden=True)
+        checkpoint_number = page.get_by_role("spinbutton", name="number input for Jump to checkpoint", include_hidden=True)
+        expect(checkpoint).to_be_hidden()
+        expect(checkpoint_number).to_be_hidden()
         page.get_by_role("button", name="▶ Train", exact=True).click()
         expect(page.get_by_role("button", name="⏸ Pause", exact=True)).to_be_visible()
         expect(progress).to_have_value(
@@ -78,22 +94,34 @@ def smoke(url: str):
         page.get_by_role("button", name="⏸ Pause", exact=True).click()
         expect(page.get_by_role("button", name="▶ Train", exact=True)).to_be_visible()
         page.get_by_role("listbox", name="Environment").click()
-        page.get_by_role("option", name="OceanSwim", exact=True).click()
+        page.get_by_role("option", name="OceanSwim (5×5)", exact=True).click()
+        expect(page.get_by_role("heading", name="Returns & Reward per 18 Steps")).to_be_visible(timeout=30_000)
+        expect(checkpoint).to_be_hidden()
+        page.get_by_role("listbox", name="Environment").click()
+        page.get_by_role("option", name="Big OceanSwim (10×10)", exact=True).click()
         expect(page.get_by_role("heading", name="Returns & Reward per 28 Steps")).to_be_visible(timeout=30_000)
+        expect(checkpoint).to_be_visible()
+        expect(checkpoint_number).to_be_hidden()
         assert page.locator("img").evaluate_all(
             "images => images.filter(image => image.src.startsWith('data:image/png')).length"
-        ) >= 3
+        ) >= 1
         expect(page.get_by_role("button", name="Fast-forward", exact=True)).to_have_count(0)
-        checkpoint = page.get_by_role("slider", name="Jump to checkpoint")
         checkpoint.focus()
         checkpoint.press("ArrowRight")
         expect(progress).to_have_value(re.compile(r"Steps: 100 \| Checkpoint: 100 training steps"), timeout=60_000)
+        expect(page.get_by_text("Checkpoint: 100 steps", exact=True)).to_be_visible()
         assert progress.evaluate("element => element.clientHeight >= 100 && element.scrollHeight <= element.clientHeight + 2")
         expect(page.get_by_role("heading", name="Returns & Reward per 28 Steps")).to_be_visible()
+        page.get_by_text("Diagnostics", exact=True).click()
+        page.get_by_role("checkbox", name="Show expected return heatmap", exact=True).check()
+        expect(page.get_by_role("heading", name="Expected Return Heatmap & Greedy Policy")).to_be_visible()
+        page.get_by_role("checkbox", name="Show expected return heatmap", exact=True).uncheck()
+        page.get_by_text("Diagnostics", exact=True).click()
         page.get_by_role("button", name="🎲 Hypothesis", exact=True).click()
         expect(progress).to_have_value(re.compile(r"Hypothesis rollout"), timeout=120_000)
         page.get_by_role("tab", name="Evaluation", exact=True).click()
         expect(page.get_by_role("listbox", name="Task preset")).to_be_visible()
+        expect(page.get_by_role("listbox", name="Task preset")).to_have_value("Big OceanSwim (10×10)")
         expect(page.get_by_role("table")).to_be_visible()
         expect(page.locator("table tr").nth(3).locator("td").nth(1)).to_have_text("8")
         for name in ("PSRL (Thompson)", "BOSS", "R-Max", "Double Q-learning"):
