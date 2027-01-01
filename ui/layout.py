@@ -45,7 +45,6 @@ from training.session import (
     DEFAULT_RIVER_SWIM_OPTIONS,
     DEFAULT_TRAINING_PROPER_REWARD_PRIOR,
     DEFAULT_TRAINING_STOCHASTIC_REWARD,
-    DEFAULT_TASK_PRESET,
     ENVIRONMENT_DEARDEN,
     ENVIRONMENT_OCEANSWIM,
     ENVIRONMENT_RIVERSWIM,
@@ -61,6 +60,7 @@ from ui.callbacks import (
     ALGORITHM_LABELS,
     checkpoint_slider_label,
     checkpoint_slider_visibility,
+    enable_rollout_heatmaps,
     environment_default_gamma,
     jump_to_checkpoint,
     reset_agent,
@@ -162,13 +162,15 @@ def _paper_evaluation_callbacks(names):
     return reset, run, lambda *values: reset(*values, preserve=True)
 
 
-DEFAULT_ENVIRONMENT = ENVIRONMENT_RIVERSWIM
+DEFAULT_ENVIRONMENT = ENVIRONMENT_OCEANSWIM
 DEFAULT_RIVERSWIM = DEFAULT_ENVIRONMENT == ENVIRONMENT_RIVERSWIM
+DEFAULT_DEARDEN = DEFAULT_ENVIRONMENT == ENVIRONMENT_DEARDEN
+DEFAULT_TASK_PRESET = "oceanswim_big"
 TRAINING_ENVIRONMENT_CHOICES = [
     (preset["label"], name) for name, preset in TASK_PRESETS.items()
     if not (is_lite() and preset.get("big_maze"))
 ] + [("Custom settings", "custom")]
-LITE_DEFAULT_RUNS = default_lite_runs() if is_lite() else PAPER_RUN_COUNT
+LITE_DEFAULT_RUNS = default_lite_runs(DEFAULT_TASK_PRESET) if is_lite() else PAPER_RUN_COUNT
 LITE_WARNING = "WARNING! Browser mode computation will be SLOW: consider downloading the repo."
 CUSTOM_PRESET_NOTE = "Custom settings selected. Adjust the controls in Interactive training; current values are unchanged."
 ALGORITHM_FAMILIES = {
@@ -551,7 +553,6 @@ INFO_JS = """
             info.setAttribute("popover", "auto");
             const button = document.createElement("button");
             button.type = "button";
-            button.popoverTargetElement = info;
             button.className = "info-toggle";
             button.textContent = "i";
             button.setAttribute("aria-label", `Information: ${label}`);
@@ -561,8 +562,11 @@ INFO_JS = """
                 // Some Gradio controls place their info inside the input label.
                 event.preventDefault();
                 event.stopPropagation();
-                info.togglePopover();
-                if (!info.matches(":popover-open")) return;
+                if (info.matches(":popover-open")) {
+                    info.hidePopover();
+                    return;
+                }
+                info.showPopover();
                 const anchor = button.getBoundingClientRect();
                 const width = info.offsetWidth;
                 const height = info.offsetHeight;
@@ -608,9 +612,6 @@ INFO_JS = """
             event.stopPropagation();
             closeHelp();
         }
-    }, true);
-    document.addEventListener("scroll", event => {
-        if (!event.target.closest?.(".info-text")) closeHelp();
     }, true);
     window.addEventListener("resize", closeHelp);
     document.addEventListener("keyup", event => {
@@ -677,7 +678,7 @@ $K$ samples.""",
                         checkpoint_step = ClippedSlider(
                             minimum=0, maximum=len(checkpoint_steps()) - 1, step=1, value=0,
                             label="Jump to checkpoint",
-                            info="Big OceanSwim: tabular and pooled, default settings, fixed interval, K=1. Release to jump.",
+                            info="Big OceanSwim: available for all default algorithm choices. Release to jump.",
                             elem_id="checkpoint-slider", visible=False,
                         )
                     checkpoint_step_label = gr.Markdown("Checkpoint: **0 steps**", visible=False)
@@ -810,7 +811,7 @@ $K$ samples.""",
                                     label="Right-bank reward", min_width=0,
                                     info="Large, hard-to-reach reward: paid when staying in the last state after swimming right (probability 0.6).",
                                 )
-                        with gr.Column(visible=False) as ocean_swim_group:
+                        with gr.Column(visible=DEFAULT_ENVIRONMENT == ENVIRONMENT_OCEANSWIM) as ocean_swim_group:
                             ocean_size_slider = ClippedSlider(
                                 OceanSwimEnv.MIN_SIZE, OceanSwimEnv.MAX_SIZE,
                                 value=DEFAULT_OCEAN_SWIM_OPTIONS["size"], step=1,
@@ -840,7 +841,7 @@ $K$ samples.""",
                             )
                         big_maze_checkbox = gr.Checkbox(
                             value=False,
-                            visible=not DEFAULT_RIVERSWIM and not is_lite(),
+                            visible=DEFAULT_DEARDEN and not is_lite(),
                             interactive=not is_lite(),
                             label="Big Maze (18×21)",
                             info=(
@@ -852,7 +853,7 @@ $K$ samples.""",
                         )
                         stochastic_reward_checkbox = gr.Checkbox(
                             value=DEFAULT_TRAINING_STOCHASTIC_REWARD,
-                            visible=not DEFAULT_RIVERSWIM,
+                            visible=DEFAULT_DEARDEN,
                             label="Stochastic reward",
                             info=(
                                 "At the goal: 1 flag pays 1; 2 flags pay 1 or 3 (50/50); "
@@ -872,7 +873,7 @@ $K$ samples.""",
                         )
                         include_wall_states_checkbox = gr.Checkbox(
                             value=False,
-                            visible=not DEFAULT_RIVERSWIM,
+                            visible=DEFAULT_DEARDEN,
                             label="Include wall cells as model states",
                             info=(
                                 "Wall cells can be hypothesized as successors, but the simulator "
@@ -1006,7 +1007,7 @@ $K$ samples.""",
                         flag_state_dropdown = gr.Dropdown(
                             choices=FLAG_STATE_CHOICES,
                             value=MOST_VISITED_FLAG_STATES,
-                            visible=not DEFAULT_RIVERSWIM,
+                            visible=DEFAULT_DEARDEN,
                             label="Flag-state value slice",
                             info="Most visited is unavailable for Big Maze.",
                         )
@@ -1038,6 +1039,7 @@ $K$ samples.""",
                             value=10,
                             minimum=1,
                             precision=0,
+                            visible=False,
                             label="Update charts every N steps" if is_lite() else "Update charts every N episodes",
                             info=(
                                 "Training progress updates every 5 steps; charts refresh at this step interval."
@@ -1297,6 +1299,11 @@ $K$ samples.""",
         cancels=[training_event],
     ).then(fn=show_train, outputs=[play_btn, pause_btn], queue=False)
     rollout_event = rollout_btn.click(
+        fn=enable_rollout_heatmaps, inputs=[chart_settings_state],
+        outputs=[show_expected_return_checkbox, show_trajectory_checkbox,
+                 expected_return_column, trajectory_column],
+        queue=False,
+    ).then(
         fn=with_config(run_rollout),
         inputs=session_inputs,
         outputs=view_outputs,

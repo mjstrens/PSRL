@@ -38,8 +38,8 @@ def available_paper_runs(options: dict, cache=None) -> int:
     return PAPER_RUN_COUNT
 
 
-def default_lite_runs() -> int:
-    task = TASK_PRESETS[DEFAULT_TASK_PRESET]
+def default_lite_runs(preset: str = DEFAULT_TASK_PRESET) -> int:
+    task = TASK_PRESETS[preset]
     environment = task["environment"]
     options = {
         "gamma": environment_default_gamma(environment), "neighbors_only": True,

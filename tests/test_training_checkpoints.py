@@ -10,7 +10,7 @@ from training.loop import _advance_training_step
 from training.session import init_session
 from ui.state import ChartSettings, ModelConfig
 from ui.training_checkpoints import (
-    available_steps, checkpoint_options, checkpoint_steps, generate, options_for_config,
+    available_steps, checkpoint_model, checkpoint_options, checkpoint_steps, generate, options_for_config,
     restore, restore_checkpoint, snapshot,
 )
 
@@ -56,6 +56,55 @@ class TrainingCheckpointTests(unittest.TestCase):
                     np.testing.assert_array_equal(restored["agent"].r_sums, reference["agent"].r_sums)
                     np.testing.assert_array_equal(restored["hypothesis_q_table"], reference["hypothesis_q_table"])
                 self.assertEqual(restored["episode_returns"], reference["episode_returns"])
+
+    def test_all_evaluation_algorithms_restore_their_own_learning_state(self):
+        from evaluation.paper_evaluation import PAPER_MODELS
+
+        for model in PAPER_MODELS:
+            with self.subTest(model=model):
+                options = checkpoint_options(model)
+                reference = init_session(**options)
+                for _ in range(100):
+                    _advance_training_step(reference)
+                restored = restore(init_session(**options), snapshot(reference))
+                for key in ("Q", "visits", "table_a", "table_b", "accumulated", "batch_count",
+                            "learn_flag", "last_attempt"):
+                    if hasattr(reference["agent"], key):
+                        np.testing.assert_array_equal(getattr(restored["agent"], key),
+                                                      getattr(reference["agent"], key))
+                if hasattr(reference["agent"], "rng"):
+                    self.assertEqual(restored["agent"].rng.bit_generator.state,
+                                     reference["agent"].rng.bit_generator.state)
+                if model in ("qlearning", "double_q", "delayed_q", "rmax"):
+                    self.assertIs(restored["hypothesis_q_table"], restored["agent"].Q)
+                for _ in range(20):
+                    expected = _advance_training_step(reference)
+                    actual = _advance_training_step(restored)
+                    self.assertEqual(actual, expected)
+                    if hasattr(reference["agent"], "Q"):
+                        np.testing.assert_array_equal(restored["agent"].Q, reference["agent"].Q)
+                self.assertEqual(restored["episode_returns"], reference["episode_returns"])
+
+    def test_checkpoint_model_matches_ui_algorithm_variants(self):
+        from dataclasses import replace
+
+        settings = ChartSettings(environment="oceanswim", ocean_swim={"size": 10, "mdp_seed": 42,
+                                                                       "reward_prior_mean": 0.0})
+        base = ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0, proper_reward_prior=True)
+        for algorithm in ("rmax", "qlearning", "double_q", "delayed_q"):
+            config = replace(base, algorithm=algorithm, posterior_model="pooled")
+            self.assertEqual(checkpoint_model(config), algorithm)
+            self.assertIsNotNone(options_for_config(config, settings))
+        for bonus, model in ((False, "ucbvi_theory"), (True, "ucbvi_greedy")):
+            config = replace(base, algorithm="ucbvi", ucbvi_bonus_scale=bonus)
+            self.assertEqual(checkpoint_model(config), model)
+            self.assertIsNotNone(options_for_config(config, settings))
+        for posterior in ("tabular", "pooled"):
+            for samples, threshold in ((0, 0), (20, 50)):
+                config = replace(base, posterior_model=posterior, posterior_samples=samples,
+                                 resampling_strategy="boss_original", resampling_threshold=threshold)
+                self.assertEqual(checkpoint_model(config), f"boss_{posterior}")
+                self.assertIsNotNone(options_for_config(config, settings))
 
     def test_catalog_is_portable_and_restores_independent_copies(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -115,6 +164,15 @@ class TrainingCheckpointTests(unittest.TestCase):
         with patch("ui.callbacks.fast_forward", return_value="restored") as forward:
             self.assertEqual(jump_to_checkpoint(None, None, None, 11), "restored")
             forward.assert_called_once_with(None, None, None, 2_000)
+
+    def test_hypothesis_enables_both_heatmaps(self):
+        from ui.callbacks import enable_rollout_heatmaps
+
+        settings = ChartSettings()
+        self.assertFalse(settings.expected or settings.trajectory)
+        expected, trajectory, expected_column, trajectory_column = enable_rollout_heatmaps(settings)
+        self.assertTrue(expected and trajectory and settings.expected and settings.trajectory)
+        self.assertTrue(expected_column["visible"] and trajectory_column["visible"])
 
     def test_fast_forward_renders_cached_posterior_mean_and_rejects_custom_settings(self):
         import gradio as gr

@@ -1,4 +1,4 @@
-"""Portable, independently restorable PSRL training checkpoints."""
+"""Portable, independently restorable training checkpoints for evaluation algorithms."""
 
 from __future__ import annotations
 
@@ -13,32 +13,43 @@ import zipfile
 
 import numpy as np
 
+from algorithms.modelfree import ModelFreeAgent
+from algorithms.pooled_mdp import PooledStrensBayesianDP
+from algorithms.ucbvi import UCBVIAgent, resolve_bonus_scale
 from evaluation.cache import cache_revision
-from evaluation.paper_evaluation import CACHE_PHASE_STEPS, PAPER_PHASES
+from evaluation.paper_evaluation import (
+    BOSS_MODELS, CACHE_PHASE_STEPS, MODEL_FREE_LABELS, PAPER_MODELS, PAPER_PHASES, UCBVI_MODEL_SCALES,
+)
 from training.loop import _advance_training_step
 from training.session import (
-    ALGORITHM_PSRL, DEFAULT_OCEAN_SWIM_OPTIONS, DEFAULT_POSTERIOR_SAMPLES, DEFAULT_RESAMPLING_THRESHOLD,
+    ALGORITHM_PSRL, ALGORITHM_UCBVI, AUTO_COUNT, AUTO_MAX_POSTERIOR_SAMPLES, AUTO_MAX_RESAMPLING_THRESHOLD,
+    DEFAULT_OCEAN_SWIM_OPTIONS, DEFAULT_POSTERIOR_SAMPLES, DEFAULT_RESAMPLING_THRESHOLD,
     DEFAULT_REWARD_PRIOR_KAPPA, DEFAULT_REWARD_PRIOR_STD, DEFAULT_TRAINING_PROPER_REWARD_PRIOR,
     DEFAULT_TRAINING_STOCHASTIC_REWARD, DEFAULT_TRANSITION_CONCENTRATION, DEFAULT_ZERO_REWARD_PROBABILITY,
-    ENVIRONMENT_OCEANSWIM, RESAMPLING_FIXED_INTERVAL, TASK_PRESETS, environment_default_gamma, init_session,
+    ENVIRONMENT_OCEANSWIM, RESAMPLING_BOSS_ORIGINAL, RESAMPLING_FIXED_INTERVAL, TASK_PRESETS,
+    environment_default_gamma, init_session,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / "lite" / "training_checkpoints.json"
-MODELS = ("tabular", "pooled")
+MODELS = PAPER_MODELS
 INTERVAL = 100
 DEFAULT_STEPS = CACHE_PHASE_STEPS[ENVIRONMENT_OCEANSWIM] * len(PAPER_PHASES)
-FORMAT = 2
+FORMAT = 3
 AGENT_ARRAYS = ("effect_counts", "r_counts", "r_sums", "r_sums_sq", "_last_value_estimate")
+ALGORITHM_ARRAYS = ("Q", "visits", "table_a", "table_b", "accumulated", "batch_count",
+                    "learn_flag", "last_attempt")
 SESSION_ARRAYS = ("hypothesis_q_table", "hypothesis_value_table", "training_sampled_rewards",
                   "reward_hypothesis_rewards", "resampling_count_baseline")
 HISTORY_ARRAYS = {"episode_returns": np.float64, "episode_expected_returns": np.float64,
                   "episode_lengths": np.int64}
 SESSION_SCALARS = (
     "total_steps", "training_reward", "completed_episode_steps_total", "goals_reached", "episode_steps", "episode_reward_sum",
-    "episode_expected_sum", "steps_since_hypothesis", "active_trajectory",
+    "episode_expected_sum", "steps_since_hypothesis", "active_trajectory", "boss_resample_pending",
+    "boss_ignored_observations",
 )
+AGENT_SCALARS = ("last_update", "t")
 
 
 def checkpoint_steps(steps: int = DEFAULT_STEPS, interval: int = INTERVAL) -> list[int]:
@@ -58,8 +69,8 @@ def checkpoint_steps(steps: int = DEFAULT_STEPS, interval: int = INTERVAL) -> li
 def checkpoint_options(model: str) -> dict:
     if model not in MODELS:
         raise ValueError(f"Unsupported checkpoint posterior: {model}")
-    return {
-        "seed": 7, "environment": ENVIRONMENT_OCEANSWIM, "posterior_model": model,
+    options = {
+        "seed": 7, "environment": ENVIRONMENT_OCEANSWIM, "posterior_model": "tabular",
         "algorithm": ALGORITHM_PSRL, "posterior_samples": DEFAULT_POSTERIOR_SAMPLES,
         "resampling_strategy": RESAMPLING_FIXED_INTERVAL,
         "resampling_threshold": DEFAULT_RESAMPLING_THRESHOLD,
@@ -74,14 +85,51 @@ def checkpoint_options(model: str) -> dict:
         "reward_prior_kappa": DEFAULT_REWARD_PRIOR_KAPPA,
         "ocean_swim": {**DEFAULT_OCEAN_SWIM_OPTIONS, "size": TASK_PRESETS["oceanswim_big"]["size"]},
     }
+    if model in ("tabular", "pooled"):
+        options["posterior_model"] = model
+    elif model in BOSS_MODELS:
+        options.update(posterior_model=BOSS_MODELS[model], posterior_samples=AUTO_COUNT,
+                       resampling_strategy=RESAMPLING_BOSS_ORIGINAL, resampling_threshold=AUTO_COUNT)
+    elif model in UCBVI_MODEL_SCALES:
+        options.update(algorithm=ALGORITHM_UCBVI, ucbvi_bonus_scale=UCBVI_MODEL_SCALES[model])
+    else:
+        options["algorithm"] = model
+    return options
+
+
+def checkpoint_model(config) -> str | None:
+    if config.algorithm == ALGORITHM_PSRL:
+        if config.posterior_model not in ("tabular", "pooled"):
+            return None
+        if config.resampling_strategy == RESAMPLING_BOSS_ORIGINAL:
+            return f"boss_{config.posterior_model}"
+        if config.resampling_strategy == RESAMPLING_FIXED_INTERVAL and int(config.posterior_samples) == 1:
+            return config.posterior_model
+    elif config.algorithm == ALGORITHM_UCBVI:
+        scale = resolve_bonus_scale(config.ucbvi_bonus_scale)
+        return next((model for model, value in UCBVI_MODEL_SCALES.items() if scale == value), None)
+    elif config.algorithm in MODELS:
+        return config.algorithm
+    return None
+
+
+def checkpoint_label(model: str) -> str:
+    if model in ("tabular", "pooled"):
+        return f"{model} PSRL"
+    if model in BOSS_MODELS:
+        return f"{BOSS_MODELS[model]} BOSS"
+    if model in UCBVI_MODEL_SCALES:
+        return f"UCBVI ({model.removeprefix('ucbvi_')})"
+    return MODEL_FREE_LABELS.get(model, model)
 
 
 def options_for_config(config, settings) -> dict | None:
     if settings is None or settings.environment != ENVIRONMENT_OCEANSWIM:
         return None
-    if config.algorithm != ALGORITHM_PSRL or config.posterior_model not in MODELS:
+    model = checkpoint_model(config)
+    if model is None:
         return None
-    options = checkpoint_options(config.posterior_model)
+    options = checkpoint_options(model)
     actual = {
         **options, "gamma": float(config.gamma), "neighbors_only": bool(config.neighbors_only),
         "include_wall_states": bool(config.include_wall_states),
@@ -97,6 +145,22 @@ def options_for_config(config, settings) -> dict | None:
         "resampling_strategy": config.resampling_strategy,
         "resampling_threshold": int(config.resampling_threshold),
     }
+    if config.algorithm != ALGORITHM_PSRL:
+        for key in ("posterior_model", "alpha_shared", "alpha_specific", "posterior_samples",
+                    "resampling_strategy", "resampling_threshold"):
+            actual[key] = options[key]
+    elif config.resampling_strategy == RESAMPLING_FIXED_INTERVAL:
+        actual["resampling_threshold"] = options["resampling_threshold"]
+    elif model in BOSS_MODELS:
+        auto = 2 + TASK_PRESETS["oceanswim_big"]["size"] ** 2 + 4
+        if actual["posterior_samples"] in (AUTO_COUNT, min(auto, AUTO_MAX_POSTERIOR_SAMPLES)):
+            actual["posterior_samples"] = options["posterior_samples"]
+        if actual["resampling_threshold"] in (AUTO_COUNT, min(auto, AUTO_MAX_RESAMPLING_THRESHOLD)):
+            actual["resampling_threshold"] = options["resampling_threshold"]
+    if config.algorithm != ALGORITHM_UCBVI:
+        actual.pop("ucbvi_bonus_scale", None)
+    elif "ucbvi_bonus_scale" in options:
+        actual["ucbvi_bonus_scale"] = resolve_bonus_scale(config.ucbvi_bonus_scale)
     return options if actual == options else None
 
 
@@ -144,8 +208,15 @@ def snapshot(session: dict) -> bytes:
         },
     }
     if session["posterior_model"] == "pooled":
-        metadata["agent"]["exception_assignments_initialized"] = agent._exception_assignments_initialized
+        if isinstance(agent, PooledStrensBayesianDP):
+            metadata["agent"]["exception_assignments_initialized"] = agent._exception_assignments_initialized
+    if hasattr(agent, "rng"):
+        metadata["agent"]["rng"] = _rng_state(agent.rng)
+    for key in AGENT_SCALARS:
+        if hasattr(agent, key):
+            metadata["agent"][key] = getattr(agent, key)
     arrays = {f"agent_{key}": getattr(agent, key) for key in AGENT_ARRAYS if getattr(agent, key) is not None}
+    arrays.update({f"agent_{key}": getattr(agent, key) for key in ALGORITHM_ARRAYS if hasattr(agent, key)})
     arrays.update({f"session_{key}": session[key] for key in SESSION_ARRAYS if session.get(key) is not None})
     if (session.get("training_sampled_rewards") is not None and session.get("reward_hypothesis_rewards") is not None
             and np.array_equal(session["training_sampled_rewards"], session["reward_hypothesis_rewards"])):
@@ -161,7 +232,7 @@ def snapshot(session: dict) -> bytes:
                    for index, entry in enumerate(session["trajectory_history"])})
     arrays["agent_movement_counts"] = np.stack([agent.observed_movement_counts_by_action[action]
                                                for action in range(env.act_dim)])
-    if session["posterior_model"] == "pooled":
+    if isinstance(agent, PooledStrensBayesianDP):
         arrays["agent_exception_assignments"] = agent.exception_assignments
     if session.get("checkpoint_display") is not None:
         arrays["display_value"], arrays["display_q"] = session["checkpoint_display"]
@@ -196,6 +267,17 @@ def restore(session: dict, data: bytes) -> dict:
             field = f"agent_{key}"
             if field in saved:
                 setattr(agent, key, saved[field].copy())
+        for key in ALGORITHM_ARRAYS:
+            field = f"agent_{key}"
+            if field in saved:
+                setattr(agent, key, saved[field].copy())
+        if isinstance(agent, ModelFreeAgent) and "session_hypothesis_q_table" in saved:
+            session["hypothesis_q_table"] = agent.Q
+        for key in AGENT_SCALARS:
+            if key in metadata["agent"]:
+                setattr(agent, key, metadata["agent"][key])
+        if "rng" in metadata["agent"]:
+            _restore_rng(agent.rng, metadata["agent"]["rng"])
         if metadata.get("warm_same"):
             agent._last_value_estimate = session["hypothesis_value_table"].copy()
         for action, movement in enumerate(saved["agent_movement_counts"]):
@@ -208,7 +290,7 @@ def restore(session: dict, data: bytes) -> dict:
             counts[effect] = counts.get(effect, 0) + int(agent.effect_counts[state, action, slot])
         agent.last_solve_converged = metadata["agent"]["last_solve_converged"]
         agent.last_solve_iterations = metadata["agent"]["last_solve_iterations"]
-        if session["posterior_model"] == "pooled":
+        if isinstance(agent, PooledStrensBayesianDP):
             agent.exception_assignments[:] = saved["agent_exception_assignments"]
             agent._exception_assignments_initialized = metadata["agent"]["exception_assignments_initialized"]
         if "display_value" in saved:
@@ -227,6 +309,10 @@ def generate(models: tuple[str, ...] = MODELS, steps: int = DEFAULT_STEPS,
     checkpoints = set(checkpoint_steps(steps, interval))
     catalog = {"format": FORMAT, "revision": cache_revision(), "interval": interval, "steps": steps,
                "schedule": sorted(checkpoints), "series": {}}
+    if output.is_file():
+        previous = json.loads(output.read_text(encoding="utf-8"))
+        if previous.get("revision") == catalog["revision"]:
+            catalog["series"] = previous.get("series", {})
     for model in models:
         options = checkpoint_options(model)
         session = init_session(**options)
@@ -237,7 +323,10 @@ def generate(models: tuple[str, ...] = MODELS, steps: int = DEFAULT_STEPS,
             if step in checkpoints:
                 session["reward_hypothesis_rewards"] = session["training_sampled_rewards"]
                 display_agent = deepcopy(session["agent"])
-                session["checkpoint_display"] = display_agent.solve_dp(*display_agent.posterior_mean_mdp())
+                if isinstance(display_agent, (ModelFreeAgent, UCBVIAgent)):
+                    session["checkpoint_display"] = display_agent.optimistic_values()
+                else:
+                    session["checkpoint_display"] = display_agent.solve_dp(*display_agent.posterior_mean_mdp())
                 data = snapshot(session)
                 session.pop("checkpoint_display")
                 entries[str(step)] = {"data": base64.b64encode(data).decode("ascii"), "bytes": len(data)}

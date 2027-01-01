@@ -84,7 +84,7 @@ class ParameterVisibilityTests(unittest.TestCase):
     def test_named_task_presets_leave_algorithm_controls_available(self):
         from ui import layout as app
 
-        self.assertEqual(app.paper_task_preset_dropdown.value, "riverswim_big")
+        self.assertEqual(app.paper_task_preset_dropdown.value, "oceanswim_big")
         settings = ChartSettings(environment="riverswim")
         updates = app._select_task_preset(
             "oceanswim", settings, "riverswim", 20, 0.35, 0.005, 1.0,
@@ -119,6 +119,7 @@ class ParameterVisibilityTests(unittest.TestCase):
         event = next(event for event in app.demo.fns.values()
                      if getattr(event.fn, "__name__", "") == "_reset_for_preset")
         values = {name: control.value for name, control in app.paper_controls.items()}
+        values["chart_settings"] = settings
         evaluation, report = event.fn("custom", *(values[name] for name in app.paper_controls))
         self.assertEqual(evaluation["config"]["river_swim"]["n_states"], 20)
         self.assertIn(app.CUSTOM_PRESET_NOTE, report)
@@ -133,11 +134,12 @@ class ParameterVisibilityTests(unittest.TestCase):
         event = app.demo.fns[dependency["id"]]
         for any_successor in (True, False):
             with self.subTest(any_successor=any_successor):
-                settings = ChartSettings()
+                settings = ChartSettings(environment="riverswim")
                 inputs = [
                     settings if control is app.chart_settings_state else control.value
                     for control in event.inputs
                 ]
+                inputs[event.inputs.index(app.environment_dropdown)] = "riverswim"
                 inputs[event.inputs.index(app.river_n_states_slider)] = 5
                 inputs[event.inputs.index(app.river_any_successor_checkbox)] = any_successor
                 event.fn(*inputs)
@@ -219,8 +221,9 @@ class ParameterVisibilityTests(unittest.TestCase):
         updates = asyncio.run(reset())
         settings = state[app.chart_settings_state._id]
         self.assertIsNot(settings, changed_settings)
-        self.assertEqual(settings.environment, "riverswim")
+        self.assertEqual(settings.environment, "oceanswim")
         self.assertEqual(settings.river_swim["n_states"], 20)
+        self.assertEqual(settings.ocean_swim["size"], 10)
         self.assertEqual((settings.reward, settings.movement, settings.interval), (True, False, 10))
         for control in (
             app.episode_timeout_override_state,
@@ -237,7 +240,7 @@ class ParameterVisibilityTests(unittest.TestCase):
         self.assertTrue(updates[app.paper_cumulative_checkbox]["value"])
         session = state[app.session_state._id]
         self.assertEqual(session["total_steps"], 0)
-        self.assertEqual(session["env"].n_states, 20)
+        self.assertEqual(session["env"].n_states, 100)
         self.assertTrue(session["agent"].proper_reward_prior)
         self.assertEqual(
             state[app.paper_evaluation_state._id]["config"]["models"],
@@ -483,8 +486,8 @@ class ParameterVisibilityTests(unittest.TestCase):
     def test_learning_curve_title_follows_maze_size(self):
         from ui import layout as app
 
-        self.assertEqual(app.learning_curve_title.value, "### Returns & Reward per 48 Steps")
-        self.assertEqual(app.learning_curve_out.label, "Returns & Reward per 48 Steps")
+        self.assertEqual(app.learning_curve_title.value, "### Returns & Reward per 28 Steps")
+        self.assertEqual(app.learning_curve_out.label, "Returns & Reward per 28 Steps")
         update = next(
             event.fn for event in app.demo.fns.values()
             if event.inputs == [app.big_maze_checkbox, app.chart_settings_state]
@@ -773,7 +776,7 @@ class ChartUpdateTests(unittest.TestCase):
             ],
         )
         self.assertEqual(timeout_default_event.outputs, [app.episode_timeout_slider])
-        self.assertFalse(app.episode_timeout_slider.visible)
+        self.assertTrue(app.episode_timeout_slider.visible)
         self.assertEqual(app.episode_timeout_slider.step, 1)
         self.assertTrue(any(
             event.inputs == [app.episode_timeout_slider]

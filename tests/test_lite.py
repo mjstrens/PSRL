@@ -40,7 +40,8 @@ class LiteProofTests(unittest.TestCase):
         from ui import layout
 
         self.assertEqual(layout.training_environment_dropdown.label, "Environment")
-        self.assertEqual(layout.training_environment_dropdown.value, "riverswim_big")
+        self.assertEqual(layout.training_environment_dropdown.value, "oceanswim_big")
+        self.assertEqual(layout.paper_task_preset_dropdown.value, "oceanswim_big")
         self.assertFalse(layout.environment_dropdown.visible)
         choices = dict(layout.training_environment_dropdown.choices)
         self.assertEqual(choices["RiverSwim (6 states)"], "riverswim")
@@ -72,6 +73,7 @@ class LiteProofTests(unittest.TestCase):
         self.assertFalse(layout.show_trajectory_checkbox.value)
         self.assertFalse(layout.expected_return_column.visible)
         self.assertFalse(layout.trajectory_column.visible)
+        self.assertFalse(layout.chart_interval_input.visible)
 
     def test_lite_warning_is_hidden_in_native_and_styled_in_browser(self):
         from ui import layout
@@ -122,10 +124,12 @@ class LiteProofTests(unittest.TestCase):
 
     def test_lite_evaluation_callbacks_never_start_uncached_runs(self):
         from ui import layout
+        from ui.state import ChartSettings
 
         values = {name: control.value for name, control in layout.paper_controls.items()}
         values.update(psrl_enabled=True, psrl_models=["tabular"], boss_enabled=False,
-                      ucbvi_enabled=False, rmax_enabled=False, model_free=[], run_count=16)
+                      ucbvi_enabled=False, rmax_enabled=False, model_free=[], run_count=16,
+                      chart_settings=ChartSettings(environment="riverswim", river_swim={"n_states": 20}))
         args = [values[name] for name in layout.paper_controls]
         cache = EvaluationCache(":memory:", revision="test")
         self.addCleanup(cache.close)

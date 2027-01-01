@@ -48,7 +48,9 @@ from ui.state import (
     _chart_lock,
     with_config,
 )
-from ui.training_checkpoints import available_steps, checkpoint_steps, options_for_config, restore_checkpoint
+from ui.training_checkpoints import (
+    available_steps, checkpoint_label, checkpoint_model, checkpoint_steps, options_for_config, restore_checkpoint,
+)
 from visualization.rendering import (
     DEFAULT_COLORMAP,
     MOST_VISITED_FLAG_STATES,
@@ -320,6 +322,8 @@ def set_expected_chart_visibility(
     show: bool, settings: ChartSettings, session: dict | None, flag_state: int,
 ):
     with settings.lock:
+        if settings.expected == bool(show):
+            return gr.update(visible=bool(show)), gr.skip()
         settings.expected = bool(show)
         if not show or session is None:
             return gr.update(visible=bool(show)), gr.skip()
@@ -333,6 +337,8 @@ def set_trajectory_chart_visibility(
     show: bool, settings: ChartSettings, session: dict | None, flag_state: int,
 ):
     with settings.lock:
+        if settings.trajectory == bool(show):
+            return gr.update(visible=bool(show)), gr.skip()
         settings.trajectory = bool(show)
         if not show or session is None:
             return gr.update(visible=bool(show)), gr.skip()
@@ -366,6 +372,12 @@ def set_chart_interval(interval: int | float | None, settings: ChartSettings):
         raise gr.Error("Chart update interval must be a positive whole number.")
     with settings.lock:
         settings.interval = int(interval)
+
+
+def enable_rollout_heatmaps(settings: ChartSettings):
+    with settings.lock:
+        settings.expected = settings.trajectory = True
+    return True, True, gr.update(visible=True), gr.update(visible=True)
 
 
 def _flag_state_description(flag_state: int) -> str:
@@ -464,10 +476,10 @@ def fast_forward(config: ModelConfig, session: dict | None,
         return (session, *(gr.skip() for _ in range(6)))
     options = options_for_config(config, chart_settings)
     if options is None:
-        raise gr.Error("Checkpoints are available for Big OceanSwim (10×10), tabular or pooled PSRL "
-                       "with default settings and fixed-interval resampling (K=1).")
+        raise gr.Error("Checkpoints are available for Big OceanSwim (10×10) with default settings for each algorithm.")
     try:
-        restored = restore_checkpoint(options["posterior_model"], int(step))
+        model = checkpoint_model(config)
+        restored = restore_checkpoint(model, int(step))
     except ValueError as error:
         raise gr.Error(str(error)) from error
     with _chart_lock(chart_settings):
@@ -476,7 +488,7 @@ def fast_forward(config: ModelConfig, session: dict | None,
         )
         movement = _movement_chart(restored["agent"], chart_settings)
         histogram = _reward_chart(restored, chart_settings)
-    status = f"Checkpoint: {step:,} training steps | Big OceanSwim, {options['posterior_model']} PSRL"
+    status = f"Checkpoint: {step:,} training steps | Big OceanSwim, {checkpoint_label(model)}"
     if is_lite():
         status = f"Steps: {step:,} | {status}"
     return restored, combined_img, trajectory_img, status, learning_curve, movement, histogram
@@ -484,7 +496,7 @@ def fast_forward(config: ModelConfig, session: dict | None,
 
 def checkpoint_slider_visibility(config: ModelConfig, chart_settings: ChartSettings | None):
     options = options_for_config(config, chart_settings)
-    update = gr.update(visible=options is not None and bool(available_steps(options["posterior_model"])))
+    update = gr.update(visible=options is not None and bool(available_steps(checkpoint_model(config))))
     return update, update
 
 

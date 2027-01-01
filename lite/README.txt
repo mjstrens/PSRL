@@ -55,9 +55,9 @@ Precompute interactive training checkpoints for Big OceanSwim (10x10):
 
   python -m ui.training_checkpoints
 
-The default stores tabular and pooled PSRL at step 0, every 100 steps through
+The default stores all evaluation algorithms at step 0, every 100 steps through
 1,000, then every 1,000 steps through 10,000 (the Big OceanSwim evaluation limit),
-using the named default settings and fixed-interval resampling with K=1. For longer
+using their named default settings. For longer
 custom horizons, snapshots are every 10,000 steps after 10,000.
 The generated lite/training_checkpoints.json contains independently restorable
 compressed NumPy snapshots (no pickle); the command reports the file size and
@@ -71,9 +71,10 @@ different horizon. The slider is shown only for supported settings, advances one
 checkpoint at a time, and displays the selected training step separately.
 The Training Environment menu lists regular and big named variants; individual
 environment parameters remain editable and custom combinations are labeled.
-At 10,000 steps there are 20 checkpoints per model, including recent chart
-history and completed episode returns. The 40 checkpoints occupy about 1.7 MB
-as JSON. Heatmaps are hidden by default; enable them in Diagnostics if desired.
+At 10,000 steps there are 20 checkpoints per model (200 total), including recent
+chart history and completed episode returns. Heatmaps are hidden by default;
+clicking Hypothesis or Policy rollout enables both, and they can also be toggled
+in Diagnostics. Big OceanSwim is the default environment.
 
 Run the browser smoke test after building:
 
