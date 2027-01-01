@@ -83,7 +83,7 @@ def build_page(entrypoint: str) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PSRL – Gradio Lite proof of concept</title>
+<title>PSRL</title>
 <script type="module">
 if ("serviceWorker" in navigator) {{
     await navigator.serviceWorker.register("./sw.js");

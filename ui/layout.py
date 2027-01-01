@@ -441,6 +441,12 @@ INFO_CSS = """
     margin: 0;
     font-weight: 700;
 }
+.training-progress textarea {
+    min-height: 8rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-y: auto;
+}
 .evaluation-suboptions {
     padding-left: 1rem;
 }
@@ -576,7 +582,7 @@ INFO_JS = """
 """
 
 with gr.Blocks(
-    title="Explorations in Posterior Sampling for Reinforcement Learning",
+    title="PSRL",
     **({"css": INFO_CSS, "js": INFO_JS} if is_lite() else {}),
 ) as demo:
     gr.Markdown(
@@ -629,14 +635,13 @@ $K$ samples.""",
                     with gr.Row():
                         checkpoint_step = gr.Dropdown(
                             choices=[(f"{step:,}", step) for step in range(0, DEFAULT_STEPS + 1, INTERVAL)],
-                            value=0, label="PSRL checkpoint (training steps)",
+                            value=None, label="Jump ahead to checkpoint",
                             info="Big OceanSwim: tabular and pooled, default settings, fixed interval, K=1.",
                         )
-                        checkpoint_btn = gr.Button("Fast-forward", min_width=100)
                     if is_lite():
                         status_out = gr.Textbox(
                             label="Training progress", value="Ready. Press Train to start.",
-                            interactive=False,
+                            interactive=False, lines=5, max_lines=10, elem_classes=["training-progress"],
                         )
                     environment_dropdown = gr.Dropdown(
                         choices=[
@@ -994,6 +999,13 @@ $K$ samples.""",
                     replicate_strens_btn = gr.Button("Replicate (Strens, 2000) settings")
 
                 with gr.Column(scale=3):
+                    initial_title = _learning_curve_title(False, chart_settings_state.value)
+                    learning_curve_title = gr.Markdown(f"### {initial_title}")
+                    learning_curve_out = PortableImage(
+                        label=initial_title,
+                        show_label=False,
+                        type="numpy",
+                    )
                     with gr.Column() as expected_return_column:
                         expected_return_title = gr.Markdown("### Expected Return Heatmap & Greedy Policy")
                         combined_out = PortableImage(
@@ -1019,13 +1031,6 @@ $K$ samples.""",
                         interactive=False,
                         type="numpy",
                         visible=False,
-                    )
-                    initial_title = _learning_curve_title(False, chart_settings_state.value)
-                    learning_curve_title = gr.Markdown(f"### {initial_title}")
-                    learning_curve_out = PortableImage(
-                        label=initial_title,
-                        show_label=False,
-                        type="numpy",
                     )
                     if not is_lite():
                         with gr.Accordion("Status & Metrics", open=False):
@@ -1240,7 +1245,7 @@ $K$ samples.""",
         inputs=session_inputs,
         outputs=view_outputs,
     )
-    checkpoint_btn.click(
+    checkpoint_step.select(
         fn=with_config(fast_forward),
         inputs=session_inputs + [checkpoint_step],
         outputs=view_outputs,

@@ -48,6 +48,7 @@ def smoke(url: str):
 
         page.goto(base + "index.html", wait_until="domcontentloaded")
         page.get_by_role("heading", name="Explorations in Posterior Sampling for Reinforcement Learning").wait_for(timeout=120_000)
+        expect(page).to_have_title("PSRL")
         page.get_by_role("tab", name="Evaluation", exact=True).click()
         expect(page.get_by_role("tabpanel").get_by_text("WARNING! Browser mode computation will be SLOW: consider downloading the repo.", exact=True)).to_be_visible()
         expect(page.get_by_role("table")).to_be_visible()
@@ -67,6 +68,7 @@ def smoke(url: str):
         expect(page.get_by_role("checkbox", name="Big Maze (18×21)", include_hidden=True)).to_be_hidden()
         progress = page.get_by_role("textbox", name="Training progress")
         expect(progress).to_be_visible()
+        assert progress.evaluate("element => element.clientHeight >= 100 && element.scrollHeight <= element.clientHeight + 2")
         page.get_by_role("button", name="▶ Train", exact=True).click()
         expect(page.get_by_role("button", name="⏸ Pause", exact=True)).to_be_visible()
         expect(progress).to_have_value(
@@ -81,10 +83,12 @@ def smoke(url: str):
         assert page.locator("img").evaluate_all(
             "images => images.filter(image => image.src.startsWith('data:image/png')).length"
         ) >= 3
-        page.get_by_role("listbox", name="PSRL checkpoint (training steps)").click()
+        expect(page.get_by_role("button", name="Fast-forward", exact=True)).to_have_count(0)
+        page.get_by_role("listbox", name="Jump ahead to checkpoint").click()
         page.get_by_role("option", name="100", exact=True).click()
-        page.get_by_role("button", name="Fast-forward", exact=True).click()
         expect(progress).to_have_value(re.compile(r"Steps: 100 \| Checkpoint: 100 training steps"), timeout=60_000)
+        assert progress.evaluate("element => element.clientHeight >= 100 && element.scrollHeight <= element.clientHeight + 2")
+        expect(page.get_by_role("heading", name="Returns & Reward per 28 Steps")).to_be_visible()
         page.get_by_role("button", name="🎲 Hypothesis", exact=True).click()
         expect(progress).to_have_value(re.compile(r"Hypothesis rollout"), timeout=120_000)
         page.get_by_role("tab", name="Evaluation", exact=True).click()

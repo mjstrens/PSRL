@@ -29,6 +29,9 @@ class TrainingCheckpointTests(unittest.TestCase):
                 np.testing.assert_array_equal(restored["agent"].r_sums, reference["agent"].r_sums)
                 np.testing.assert_array_equal(restored["agent"].r_sums_sq, reference["agent"].r_sums_sq)
                 np.testing.assert_array_equal(restored["hypothesis_q_table"], reference["hypothesis_q_table"])
+                for key in ("episode_returns", "episode_expected_returns", "episode_lengths"):
+                    self.assertEqual(restored[key], reference[key])
+                self.assertEqual(len(restored["episode_returns"]), 3)
                 for key in ("rng", "rollout_rng", "policy_rng"):
                     self.assertEqual(restored[key].bit_generator.state, reference[key].bit_generator.state)
                 self.assertEqual(restored["env"].rng.bit_generator.state, reference["env"].rng.bit_generator.state)
@@ -58,6 +61,15 @@ class TrainingCheckpointTests(unittest.TestCase):
             self.assertNotEqual(second["agent"].r_counts[0, 0], -1)
             self.assertEqual(first["checkpoint_step"], 100)
             self.assertIn("checkpoint_display", first)
+            self.assertEqual(len(first["episode_returns"]), 3)
+            self.assertEqual(len(first["episode_expected_returns"]), 3)
+            self.assertEqual(first["episode_lengths"], [28, 28, 28])
+            for _ in range(100):
+                _advance_training_step(second)
+            reference = restore_checkpoint("tabular", 200, catalog)
+            self.assertEqual(second["episode_returns"], reference["episode_returns"])
+            self.assertEqual(second["episode_expected_returns"], reference["episode_expected_returns"])
+            self.assertEqual(second["episode_lengths"], reference["episode_lengths"])
             self.assertTrue(all(entry["bytes"] > 0 for series in catalog["series"].values()
                                 for entry in series["checkpoints"].values()))
             with self.assertRaisesRegex(ValueError, "No published checkpoint"):
@@ -78,6 +90,7 @@ class TrainingCheckpointTests(unittest.TestCase):
     def test_fast_forward_renders_cached_posterior_mean_and_rejects_custom_settings(self):
         import gradio as gr
         from ui.callbacks import fast_forward
+        from visualization.rendering import _render_learning_curve
 
         settings = ChartSettings(environment="oceanswim", ocean_swim={"size": 10, "mdp_seed": 42,
                                                                        "reward_prior_mean": 0.0},
@@ -91,8 +104,20 @@ class TrainingCheckpointTests(unittest.TestCase):
                     output = fast_forward(config, None, settings, 100)
             self.assertEqual(output[0]["total_steps"], 100)
             self.assertEqual(output[1:4], ("expected", "trajectory", "Checkpoint: 100 training steps | Big OceanSwim, tabular PSRL"))
+            restored = output[0]
+            self.assertEqual(len(restored["episode_returns"]), 3)
+            chart = _render_learning_curve(restored["episode_returns"], restored["episode_lengths"], 28,
+                                           restored["episode_expected_returns"], show_average=False)
+            reference = init_session(**checkpoint_options("tabular"))
+            for _ in range(100):
+                _advance_training_step(reference)
+            np.testing.assert_array_equal(chart, _render_learning_curve(
+                reference["episode_returns"], reference["episode_lengths"], 28,
+                reference["episode_expected_returns"], show_average=False))
+            self.assertFalse(np.array_equal(chart, _render_learning_curve([], [], 28, [], show_average=False)))
             with self.assertRaisesRegex(gr.Error, "default settings"):
                 fast_forward(config, None, ChartSettings(), 100)
+            self.assertEqual(fast_forward(config, None, ChartSettings(), None)[0], None)
 
     def test_checkpoint_pooled_rollout_does_not_mutate_restored_agent(self):
         from ui.callbacks import run_rollout

@@ -29,7 +29,7 @@ def read_cache():
     return "No cached proof-of-concept result yet." if cached is None else f"Cached reward: {cached['reward']:.3f}"
 
 
-with gr.Blocks(title="PSRL Gradio Lite proof of concept") as demo:
+with gr.Blocks(title="PSRL") as demo:
     gr.Markdown("## PSRL Gradio Lite proof of concept")
     gr.Markdown("Runs 20 OceanSwim steps with Double Q-learning and checks the cache.")
     run = gr.Button("Run short OceanSwim evaluation")

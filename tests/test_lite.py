@@ -16,6 +16,8 @@ from evaluation.precompute import preset_options
 class LiteProofTests(unittest.TestCase):
     def test_build_embeds_shared_source_and_pinned_runtime(self):
         page = build_page("entrypoint.py")
+        self.assertIn("<title>PSRL</title>", page)
+        self.assertIn("<title>PSRL</title>", build_page("poc.py"))
         self.assertIn("@gradio/lite@5.45.0/dist/lite.js", page)
         self.assertIn('name="ui/layout.py"', page)
         self.assertIn('name="runtime/backend.py"', page)
@@ -28,6 +30,23 @@ class LiteProofTests(unittest.TestCase):
         requirements = page.split("<gradio-requirements>", 1)[1].split("</gradio-requirements>", 1)[0]
         self.assertNotIn("numba", requirements)
         self.assertIn("runtime/backend.py", [name for name, _ in source_files()])
+
+    def test_application_title_is_psrl(self):
+        from ui import layout
+
+        self.assertEqual(layout.demo.title, "PSRL")
+
+    def test_checkpoint_dropdown_is_automatic_and_returns_chart_is_first(self):
+        from ui import layout
+
+        self.assertEqual(layout.checkpoint_step.label, "Jump ahead to checkpoint")
+        self.assertIsNone(layout.checkpoint_step.value)
+        self.assertFalse(hasattr(layout, "checkpoint_btn"))
+        self.assertLess(layout.learning_curve_title._id, layout.expected_return_title._id)
+        self.assertLess(layout.expected_return_title._id, layout.trajectory_title._id)
+        self.assertIn(".training-progress textarea", layout.INFO_CSS)
+        self.assertTrue(any(event["targets"] == [(layout.checkpoint_step._id, "select")]
+                            for event in layout.demo.config["dependencies"]))
 
     def test_lite_warning_is_hidden_in_native_and_styled_in_browser(self):
         from ui import layout

@@ -459,7 +459,9 @@ def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None
 
 
 def fast_forward(config: ModelConfig, session: dict | None,
-                 chart_settings: ChartSettings | None, step: int):
+                 chart_settings: ChartSettings | None, step: int | None):
+    if step is None:
+        return (session, *(gr.skip() for _ in range(6)))
     options = options_for_config(config, chart_settings)
     if options is None:
         raise gr.Error("Checkpoints are available for Big OceanSwim (10×10), tabular or pooled PSRL "
