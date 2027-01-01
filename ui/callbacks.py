@@ -200,6 +200,13 @@ def _observed_transitions(session: dict) -> int:
     )
 
 
+def _episode_progress(session: dict) -> str:
+    number = len(session["episode_returns"]) + 1
+    if session.get("continuing"):
+        return f"Episode {number:,} ({session['episode_step_limit']:,}-step block)"
+    return f"Episode {number:,}"
+
+
 def _new_session(config: ModelConfig, chart_settings: ChartSettings | None) -> dict:
     return init_session(
         config.gamma,
@@ -458,7 +465,7 @@ def reset_agent(config: ModelConfig, chart_settings: ChartSettings | None = None
            if new_session["environment"] == ENVIRONMENT_DEARDEN else "no flags.")
     )
     if is_lite():
-        status = f"Steps: 0 | {status}"
+        status = f"Steps: 0 | {_episode_progress(new_session)} | {status}"
     return (
         new_session,
         combined_img,
@@ -490,7 +497,7 @@ def fast_forward(config: ModelConfig, session: dict | None,
         histogram = _reward_chart(restored, chart_settings)
     status = f"Checkpoint: {step:,} training steps | Big OceanSwim, {checkpoint_label(model)}"
     if is_lite():
-        status = f"Steps: {step:,} | {status}"
+        status = f"Steps: {step:,} | {_episode_progress(restored)} | {status}"
     return restored, combined_img, trajectory_img, status, learning_curve, movement, histogram
 
 
@@ -518,11 +525,11 @@ def run_training(
     _ensure_lite_environment(config)
     if _session_needs_reset(session, config, chart_settings):
         session = _new_session(config, chart_settings)
-        status = "Steps: 0 | Ready to train." if is_lite() else gr.skip()
+        status = f"Steps: 0 | {_episode_progress(session)} | Ready to train." if is_lite() else gr.skip()
         yield (session, gr.skip(), gr.skip(), status, gr.skip(), gr.skip(), None)
     elif is_lite():
         yield (session, gr.skip(), gr.skip(),
-               f"Steps: {session['total_steps']:,} | Training running…",
+               f"Steps: {session['total_steps']:,} | {_episode_progress(session)} | Training running…",
                gr.skip(), gr.skip(), gr.skip())
 
     while True:
@@ -583,7 +590,8 @@ def run_training(
                 else:
                     combined_img = trajectory_img = learning_curve = movement = histogram = gr.skip()
                 status = (
-                    f"Steps: {total_steps:,} | Episode moves: {session['episode_steps']}/"
+                    f"Steps: {total_steps:,} | {_episode_progress(session)} | "
+                    f"Episode moves: {session['episode_steps']}/"
                     f"{session.get('episode_step_limit', 0) or 'no-limit'} | "
                     f"Accumulated reward: {session['training_reward']:.2f} | "
                     f"{_observed_transitions(session):,} transitions observed"
@@ -626,6 +634,7 @@ def stop_training(session: dict | None, chart_settings: ChartSettings | None = N
         total_observations = _observed_transitions(session)
         status = (
             f"Training paused at step {session['total_steps']:,} | "
+            f"{_episode_progress(session)} | "
             f"Episode progress: {session['episode_steps']}/"
             f"{session.get('episode_step_limit', 0) or 'no-limit'} moves | "
             f"{_average_episode_duration_summary(session)} | "

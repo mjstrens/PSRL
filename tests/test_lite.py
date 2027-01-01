@@ -188,10 +188,38 @@ class LiteProofTests(unittest.TestCase):
             stream.close()
         self.assertIn("Training running", starting[3])
         self.assertIn("Steps: 1", first[3])
+        self.assertIn("Episode 1", first[3])
         self.assertIn("Steps: 5", second[3])
         self.assertIn("Steps: 10", third[3])
         self.assertEqual(third[1:3], ("expected", "trajectory"))
         charts.assert_called_once()
+
+    def test_lite_episode_progress_tracks_completed_reporting_blocks(self):
+        from ui.callbacks import _episode_progress, run_training, stop_training
+        from ui.state import ChartSettings, ModelConfig
+        from training.session import init_session
+
+        session = init_session(environment="oceanswim", ocean_swim={"size": 10},
+                               proper_reward_prior=True)
+        settings = ChartSettings(environment="oceanswim", ocean_swim=session["ocean_swim"])
+        config = ModelConfig(0.99, "tabular", 0, True, False, 0.1, 0.0, 0,
+                             proper_reward_prior=True)
+        self.assertEqual(_episode_progress(session), "Episode 1 (28-step block)")
+        session["episode_returns"] = [1.0, 2.0, 3.0]
+        session["total_steps"] = 100
+        session["episode_steps"] = 16
+        self.assertEqual(_episode_progress(session), "Episode 4 (28-step block)")
+
+        def step(current):
+            current["total_steps"] += 1
+            return {"episode_complete": False}
+
+        with patch("ui.callbacks.is_lite", return_value=True), \
+                patch("ui.callbacks._advance_training_step", side_effect=step):
+            stream = run_training(config, session, settings)
+            self.assertIn("Episode 4 (28-step block)", next(stream)[3])
+            stream.close()
+            self.assertIn("Episode 4 (28-step block)", stop_training(session, settings)[3])
 
     def test_lite_trajectory_includes_active_steps(self):
         from visualization.rendering import _display_trajectories
